@@ -527,12 +527,13 @@ export function createMemoryStore(inputConfig = {}) {
           version: 1,
           sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
           lastConsolidatedAt: parsed.lastConsolidatedAt || null,
+          llm: parsed.llm && typeof parsed.llm === 'object' ? parsed.llm : null,
         };
       }
     } catch {
       // Missing or corrupt state is rebuilt below.
     }
-    return { version: 1, sessions: {}, lastConsolidatedAt: null };
+    return { version: 1, sessions: {}, lastConsolidatedAt: null, llm: null };
   }
 
   function saveState(state) {

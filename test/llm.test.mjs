@@ -203,6 +203,9 @@ test('plugin apply schedules model extraction after a live turn ends', async () 
     const text = fs.readFileSync(path.join(summaryDir, file), 'utf8');
     assert.match(text, /llm_extracted: true/);
     assert.match(text, /LLM extracted task/);
+    const state = JSON.parse(fs.readFileSync(path.join(root, 'state.json'), 'utf8'));
+    assert.equal(state.llm.extract.ok, true);
+    assert.equal(state.llm.consolidate.ok, true);
   } finally {
     cleanup();
   }
