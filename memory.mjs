@@ -64,6 +64,18 @@ export function resolveMemoryConfig(input = {}) {
     maxUserRequestChars: positiveInt(raw.maxUserRequestChars, 600, 80, 4000, 'maxUserRequestChars'),
     maxAssistantChars: positiveInt(raw.maxAssistantChars, 1200, 80, 8000, 'maxAssistantChars'),
     autoSummarize: raw.autoSummarize !== false,
+    llmExtract: raw.llmExtract !== false,
+    llmConsolidate: raw.llmConsolidate !== false,
+    extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
+    extractModel: typeof raw.extractModel === 'string' ? raw.extractModel.trim() : '',
+    consolidationProvider: typeof raw.consolidationProvider === 'string' ? raw.consolidationProvider.trim() : '',
+    consolidationModel: typeof raw.consolidationModel === 'string' ? raw.consolidationModel.trim() : '',
+    llmTimeoutMs: positiveInt(raw.llmTimeoutMs, 60000, 1000, 600000, 'llmTimeoutMs'),
+    extractMaxTokens: positiveInt(raw.extractMaxTokens, 2048, 128, 32000, 'extractMaxTokens'),
+    consolidateMaxTokens: positiveInt(raw.consolidateMaxTokens, 4096, 128, 32000, 'consolidateMaxTokens'),
+    maxLlmInputChars: positiveInt(raw.maxLlmInputChars, 40000, 2000, 400000, 'maxLlmInputChars'),
+    maxLlmSummaries: positiveInt(raw.maxLlmSummaries, 12, 1, 100, 'maxLlmSummaries'),
+    maxLlmNotes: positiveInt(raw.maxLlmNotes, 40, 1, 500, 'maxLlmNotes'),
   });
 }
 
@@ -110,6 +122,10 @@ function collapse(text, maxChars) {
   const value = redactSecrets(text).replace(/\s+/g, ' ').trim();
   if (maxChars === undefined || value.length <= maxChars) return value;
   return `${value.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+export function sanitizeText(text, maxChars) {
+  return collapse(text, maxChars);
 }
 
 function truncateKeepingLines(text, maxChars) {
@@ -312,21 +328,44 @@ function listLines(section) {
     .filter(Boolean);
 }
 
-function renderSessionSummary(digest) {
+function renderSessionSummary(digest, llm = null) {
   const meta = {
     session_id: digest.sessionId,
     cwd: digest.cwd,
     created_at: isoDate(digest.createdAt),
     updated_at: isoDate(digest.updatedAt),
     turns: digest.turns,
+    ...llm === null ? {} : {
+      llm_extracted: 'true',
+      ...llm.outcome ? { outcome: llm.outcome } : {},
+    },
   };
   const lines = [serializeFrontmatter(meta), `# ${collapse(digest.title, 200)}`, ''];
+  if (llm !== null) {
+    lines.push('## Task', '', collapse(llm.task || digest.title, 500), '');
+    lines.push('## Outcome', '', llm.outcome || 'unknown', '');
+  }
   lines.push('## User requests', '');
-  if (digest.userRequests.length === 0) lines.push('(none)');
-  else digest.userRequests.forEach((request, index) => lines.push(`${index + 1}. ${request}`));
+  const userRequests = llm?.user_requests?.length ? llm.user_requests : digest.userRequests;
+  if (userRequests.length === 0) lines.push('(none)');
+  else userRequests.forEach((request, index) => lines.push(`${index + 1}. ${request}`));
   lines.push('', '## Assistant outcomes', '');
-  if (digest.assistantOutcomes.length === 0) lines.push('(none)');
-  else for (const outcome of digest.assistantOutcomes) lines.push(`- ${outcome}`);
+  const assistantOutcomes = llm?.assistant_outcomes?.length ? llm.assistant_outcomes : digest.assistantOutcomes;
+  if (assistantOutcomes.length === 0) lines.push('(none)');
+  else for (const outcome of assistantOutcomes) lines.push(`- ${outcome}`);
+  if (llm !== null) {
+    const extraSections = [
+      ['Preference signals', llm.preferences],
+      ['Reusable knowledge', llm.reusable_knowledge],
+      ['Failures and how to do differently', llm.failures],
+      ['References', llm.references],
+    ];
+    for (const [heading, items] of extraSections) {
+      lines.push('', `## ${heading}`, '');
+      if (!Array.isArray(items) || items.length === 0) lines.push('(none)');
+      else for (const item of items) lines.push(`- ${collapse(item, 1000)}`);
+    }
+  }
   lines.push('', '## Tools used', '');
   const toolEntries = Object.entries(digest.tools);
   if (toolEntries.length === 0) lines.push('(none)');
@@ -352,11 +391,56 @@ function parseSummary(text) {
   return {
     meta,
     title: titleMatch ? titleMatch[1].trim() : (meta.title || meta.session_id || 'Session'),
+    task: markdownSection(body, 'Task'),
+    outcome: markdownSection(body, 'Outcome') || meta.outcome || '',
     userRequests: listLines(markdownSection(body, 'User requests')),
     assistantOutcomes: listLines(markdownSection(body, 'Assistant outcomes')),
+    preferenceSignals: listLines(markdownSection(body, 'Preference signals')),
+    reusableKnowledge: listLines(markdownSection(body, 'Reusable knowledge')),
+    failures: listLines(markdownSection(body, 'Failures and how to do differently')),
+    references: listLines(markdownSection(body, 'References')),
     tools: listLines(markdownSection(body, 'Tools used')),
     files: listLines(markdownSection(body, 'Files touched')),
     body,
+  };
+}
+
+function normalizeStringArray(value, maxItems = 200, maxChars = 1000) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map(item => collapse(typeof item === 'string' ? item : JSON.stringify(item), maxChars))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+export function normalizeConsolidated(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const workspaceNotes = [];
+  const rawNotes = value.workspace_notes ?? value.workspaceNotes;
+  if (Array.isArray(rawNotes)) {
+    for (const entry of rawNotes) {
+      if (typeof entry === 'string') {
+        const text = collapse(entry, 1000);
+        if (text) workspaceNotes.push({ cwd: 'global', items: [text] });
+      } else if (entry && typeof entry === 'object') {
+        const cwd = typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd.trim() : 'global';
+        const items = normalizeStringArray(entry.items ?? entry.notes ?? [], 100, 1000);
+        if (items.length) workspaceNotes.push({ cwd, items });
+      }
+    }
+  } else if (rawNotes && typeof rawNotes === 'object') {
+    for (const [cwd, items] of Object.entries(rawNotes)) {
+      const normalized = normalizeStringArray(Array.isArray(items) ? items : [items], 100, 1000);
+      if (normalized.length) workspaceNotes.push({ cwd: cwd || 'global', items: normalized });
+    }
+  }
+  return {
+    profile: collapse(typeof value.profile === 'string' ? value.profile : '', 4000),
+    preferences: normalizeStringArray(value.preferences, 200, 1000),
+    workspaceNotes,
+    reusableKnowledge: normalizeStringArray(value.reusable_knowledge ?? value.reusableKnowledge, 300, 1000),
+    failures: normalizeStringArray(value.failures, 200, 1000),
+    sessionInsights: normalizeStringArray(value.session_insights ?? value.sessionInsights, 200, 1000),
   };
 }
 
@@ -421,6 +505,7 @@ export function createMemoryStore(inputConfig = {}) {
     summary: path.join(root, 'memory_summary.md'),
     registry: path.join(root, 'MEMORY.md'),
     raw: path.join(root, 'raw_memories.md'),
+    consolidated: path.join(root, 'consolidated.json'),
     summaries: path.join(root, 'rollout_summaries'),
     notes: path.join(root, 'notes'),
     state: path.join(root, 'state.json'),
@@ -505,13 +590,20 @@ export function createMemoryStore(inputConfig = {}) {
         file: `rollout_summaries/${name}`,
         meta: parsed.meta,
         title: parsed.title,
+        task: parsed.task,
+        outcome: parsed.outcome,
         date,
         mtimeMs: stat.mtimeMs,
         sessionId: parsed.meta.session_id || name.replace(/\.md$/, ''),
         cwd: parsed.meta.cwd || '',
         turns: Number(parsed.meta.turns) || 0,
+        llmExtracted: parsed.meta.llm_extracted === 'true',
         userRequests: parsed.userRequests,
         assistantOutcomes: parsed.assistantOutcomes,
+        preferenceSignals: parsed.preferenceSignals,
+        reusableKnowledge: parsed.reusableKnowledge,
+        failures: parsed.failures,
+        references: parsed.references,
         tools: parsed.tools,
         files: parsed.files,
         text,
@@ -521,34 +613,71 @@ export function createMemoryStore(inputConfig = {}) {
     return summaries;
   }
 
-  function buildSummary(notes, summaries) {
+  function buildSummary(notes, summaries, consolidated = null) {
     const lines = ['v1', ''];
-    const preferences = notes.filter(note => PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
-    const workspaceNotes = notes.filter(note => !PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
-
-    lines.push('## User Profile', '');
-    if (preferences.length === 0) lines.push('- (no explicit preferences recorded yet)', '');
-    else {
-      for (const note of preferences) {
-        const cwd = note.cwd ? `; cwd: ${note.cwd}` : '';
-        lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file}${cwd})`);
-      }
-    }
-    lines.push('', '## Workspace Notes', '');
-    if (workspaceNotes.length === 0) lines.push('(none)', '');
-    else {
-      const grouped = new Map();
-      for (const note of workspaceNotes) {
-        const key = note.cwd || 'global';
-        if (!grouped.has(key)) grouped.set(key, []);
-        grouped.get(key).push(note);
-      }
-      for (const cwd of [...grouped.keys()].sort()) {
-        lines.push(`### ${cwd}`, '');
-        for (const note of grouped.get(cwd)) {
-          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file})`);
+    if (consolidated) {
+      lines.push('## User Profile', '', consolidated.profile || '(none)', '');
+      lines.push('## User Preferences', '');
+      if (consolidated.preferences.length === 0) lines.push('(none)');
+      else for (const item of consolidated.preferences) lines.push(`- ${collapse(item, 800)}`);
+      lines.push('', '## Workspace Notes', '');
+      if (consolidated.workspaceNotes.length === 0) lines.push('(none)');
+      else {
+        for (const group of consolidated.workspaceNotes) {
+          lines.push(`### ${group.cwd}`, '');
+          for (const item of group.items) lines.push(`- ${collapse(item, 800)}`);
+          lines.push('');
         }
-        lines.push('');
+      }
+      lines.push('## Reusable Knowledge', '');
+      if (consolidated.reusableKnowledge.length === 0) lines.push('(none)');
+      else for (const item of consolidated.reusableKnowledge) lines.push(`- ${collapse(item, 800)}`);
+      lines.push('', '## Failures and How to Do Differently', '');
+      if (consolidated.failures.length === 0) lines.push('(none)');
+      else for (const item of consolidated.failures) lines.push(`- ${collapse(item, 800)}`);
+      if (consolidated.sessionInsights.length) {
+        lines.push('', '## Session Insights', '');
+        for (const item of consolidated.sessionInsights) lines.push(`- ${collapse(item, 800)}`);
+      }
+      const haystack = JSON.stringify(consolidated).toLowerCase();
+      const unrepresented = notes.filter(note => {
+        const needle = collapse(note.content, 120).toLowerCase().slice(0, 40);
+        return needle.length > 0 && !haystack.includes(needle);
+      }).slice(0, config.maxSummaryNotes);
+      if (unrepresented.length) {
+        lines.push('', '## Explicit Notes', '');
+        for (const note of unrepresented) {
+          const cwd = note.cwd ? `; cwd: ${note.cwd}` : '';
+          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file}${cwd})`);
+        }
+      }
+    } else {
+      const preferences = notes.filter(note => PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
+      const workspaceNotes = notes.filter(note => !PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
+      lines.push('## User Profile', '');
+      if (preferences.length === 0) lines.push('- (no explicit preferences recorded yet)', '');
+      else {
+        for (const note of preferences) {
+          const cwd = note.cwd ? `; cwd: ${note.cwd}` : '';
+          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file}${cwd})`);
+        }
+      }
+      lines.push('', '## Workspace Notes', '');
+      if (workspaceNotes.length === 0) lines.push('(none)', '');
+      else {
+        const grouped = new Map();
+        for (const note of workspaceNotes) {
+          const key = note.cwd || 'global';
+          if (!grouped.has(key)) grouped.set(key, []);
+          grouped.get(key).push(note);
+        }
+        for (const cwd of [...grouped.keys()].sort()) {
+          lines.push(`### ${cwd}`, '');
+          for (const note of grouped.get(cwd)) {
+            lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file})`);
+          }
+          lines.push('');
+        }
       }
     }
     lines.push('## Recent Sessions', '');
@@ -564,8 +693,9 @@ export function createMemoryStore(inputConfig = {}) {
       for (const cwd of [...grouped.keys()].sort()) {
         lines.push(`### ${cwd}`, '');
         for (const summary of grouped.get(cwd)) {
-          const request = summary.userRequests[0] ? collapse(summary.userRequests[0], 180) : 'no user request';
-          lines.push(`- [${dateOnly(summary.date)}] ${collapse(summary.title, 160)} — ${request} (${summary.turns} turns; summary: ${summary.file})`);
+          const request = summary.task ? collapse(summary.task, 180) : summary.userRequests[0] ? collapse(summary.userRequests[0], 180) : 'no user request';
+          const outcome = summary.outcome ? `; outcome: ${summary.outcome}` : '';
+          lines.push(`- [${dateOnly(summary.date)}] ${collapse(summary.title, 160)} — ${request} (${summary.turns} turns${outcome}; summary: ${summary.file})`);
         }
         lines.push('');
       }
@@ -573,16 +703,47 @@ export function createMemoryStore(inputConfig = {}) {
     return `${lines.join('\n').trimEnd()}\n`;
   }
 
-  function buildRegistry(notes, summaries) {
+  function buildRegistry(notes, summaries, consolidated = null) {
     const lines = [
       '# DSH Memory Registry',
       '',
       `Generated by dsh-memory at ${new Date().toISOString()}. This is the searchable registry; memory_summary.md is the injected summary.`,
       'Do not edit generated files directly. Add explicit notes with memory_note, or edit notes/ and run consolidation.',
       '',
-      '## Notes',
-      '',
     ];
+    if (consolidated) {
+      lines.push('## Consolidated Knowledge', '');
+      if (consolidated.profile) lines.push('### User profile', '', consolidated.profile, '');
+      if (consolidated.preferences.length) {
+        lines.push('### User preferences', '');
+        for (const item of consolidated.preferences) lines.push(`- ${collapse(item, 1000)}`);
+        lines.push('');
+      }
+      if (consolidated.workspaceNotes.length) {
+        lines.push('### Workspace notes', '');
+        for (const group of consolidated.workspaceNotes) {
+          lines.push(`#### ${group.cwd}`, '');
+          for (const item of group.items) lines.push(`- ${collapse(item, 1000)}`);
+          lines.push('');
+        }
+      }
+      if (consolidated.reusableKnowledge.length) {
+        lines.push('### Reusable knowledge', '');
+        for (const item of consolidated.reusableKnowledge) lines.push(`- ${collapse(item, 1000)}`);
+        lines.push('');
+      }
+      if (consolidated.failures.length) {
+        lines.push('### Failures and how to do differently', '');
+        for (const item of consolidated.failures) lines.push(`- ${collapse(item, 1000)}`);
+        lines.push('');
+      }
+      if (consolidated.sessionInsights.length) {
+        lines.push('### Session insights', '');
+        for (const item of consolidated.sessionInsights) lines.push(`- ${collapse(item, 1000)}`);
+        lines.push('');
+      }
+    }
+    lines.push('## Notes', '');
     if (notes.length === 0) lines.push('(none)', '');
     else {
       for (const note of notes) {
@@ -611,11 +772,23 @@ export function createMemoryStore(inputConfig = {}) {
           lines.push(`- session_id: ${summary.sessionId}`);
           lines.push(`- updated_at: ${isoDate(summary.date)}`);
           lines.push(`- summary: ${summary.file}`);
+          if (summary.task) lines.push(`- task: ${collapse(summary.task, 400)}`);
+          if (summary.outcome) lines.push(`- outcome: ${summary.outcome}`);
+          if (summary.llmExtracted) lines.push('- extracted_by: model');
           if (summary.userRequests.length) {
             lines.push(`- user requests: ${summary.userRequests.slice(0, 5).map(item => collapse(item, 220)).join(' | ')}`);
           }
           if (summary.assistantOutcomes.length) {
             lines.push(`- assistant outcomes: ${summary.assistantOutcomes.slice(-3).map(item => collapse(item, 260)).join(' | ')}`);
+          }
+          if (summary.preferenceSignals.length) {
+            lines.push(`- preference signals: ${summary.preferenceSignals.slice(0, 8).map(item => collapse(item, 260)).join(' | ')}`);
+          }
+          if (summary.reusableKnowledge.length) {
+            lines.push(`- reusable knowledge: ${summary.reusableKnowledge.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
+          }
+          if (summary.failures.length) {
+            lines.push(`- failures: ${summary.failures.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
           }
           if (summary.tools.length) lines.push(`- tools: ${summary.tools.join(', ')}`);
           if (summary.files.length) lines.push(`- files: ${summary.files.slice(0, 20).join(', ')}`);
@@ -643,17 +816,48 @@ export function createMemoryStore(inputConfig = {}) {
     return `${lines.join('\n').trimEnd()}\n`;
   }
 
+  function readConsolidated() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(paths.consolidated, 'utf8'));
+      return normalizeConsolidated(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  function consolidationInput() {
+    return {
+      previous: readConsolidated(),
+      notes: readNotes(),
+      summaries: readSummaries(),
+    };
+  }
+
+  function saveConsolidated(value) {
+    const normalized = normalizeConsolidated(value);
+    if (!normalized) throw new Error('consolidated memory must be a JSON object');
+    const stored = { version: 1, updatedAt: new Date().toISOString(), ...normalized };
+    writeAtomic(paths.consolidated, `${JSON.stringify(stored, null, 2)}\n`);
+    return stored;
+  }
+
   function consolidate() {
     ensureLayout();
     const notes = readNotes();
     const summaries = readSummaries();
-    writeAtomic(paths.summary, buildSummary(notes, summaries));
-    writeAtomic(paths.registry, buildRegistry(notes, summaries));
+    const consolidated = readConsolidated();
+    writeAtomic(paths.summary, buildSummary(notes, summaries, consolidated));
+    writeAtomic(paths.registry, buildRegistry(notes, summaries, consolidated));
     writeAtomic(paths.raw, buildRaw(summaries));
     const state = loadState();
     state.lastConsolidatedAt = new Date().toISOString();
     saveState(state);
-    return { notes: notes.length, summaries: summaries.length, lastConsolidatedAt: state.lastConsolidatedAt };
+    return {
+      notes: notes.length,
+      summaries: summaries.length,
+      consolidated: Boolean(consolidated),
+      lastConsolidatedAt: state.lastConsolidatedAt,
+    };
   }
 
   function init() {
@@ -668,6 +872,7 @@ export function createMemoryStore(inputConfig = {}) {
 
   function status() {
     const state = loadState();
+    const consolidated = readConsolidated();
     const sizeOf = file => {
       try {
         return fs.statSync(file).size;
@@ -680,17 +885,29 @@ export function createMemoryStore(inputConfig = {}) {
       sessionsRoot: config.sessionsRoot,
       autoSummarize: config.autoSummarize,
       maxSummaryChars: config.maxSummaryChars,
+      llmExtract: config.llmExtract,
+      llmConsolidate: config.llmConsolidate,
+      extractRoute: config.extractProvider && config.extractModel
+        ? { provider: config.extractProvider, model: config.extractModel }
+        : null,
+      consolidationRoute: config.consolidationProvider && config.consolidationModel
+        ? { provider: config.consolidationProvider, model: config.consolidationModel }
+        : null,
       notes: listFiles(paths.notes, '.md').length,
       summaries: listFiles(paths.summaries, '.md').length,
       knownSessions: Object.keys(state.sessions).length,
       summaryBytes: sizeOf(paths.summary),
       registryBytes: sizeOf(paths.registry),
       rawBytes: sizeOf(paths.raw),
+      hasConsolidated: Boolean(consolidated),
+      consolidatedBytes: sizeOf(paths.consolidated),
+      llm: state.llm || null,
       lastConsolidatedAt: state.lastConsolidatedAt,
       files: {
         summary: paths.summary,
         registry: paths.registry,
         raw: paths.raw,
+        consolidated: paths.consolidated,
         notes: paths.notes,
         summaries: paths.summaries,
       },
@@ -699,6 +916,7 @@ export function createMemoryStore(inputConfig = {}) {
 
   function writeSessionSummary(digest, extra = {}) {
     ensureLayout();
+    const { llm = null, llmModel, ...stateExtra } = extra;
     const state = loadState();
     const existing = state.sessions[digest.sessionId];
     const existingFile = existing?.file;
@@ -716,7 +934,7 @@ export function createMemoryStore(inputConfig = {}) {
       }
     }
     const file = `rollout_summaries/${name}`;
-    writeAtomic(path.join(paths.summaries, name), renderSessionSummary(digest));
+    writeAtomic(path.join(paths.summaries, name), renderSessionSummary(digest, llm));
     state.sessions[digest.sessionId] = {
       file,
       cwd: digest.cwd,
@@ -724,10 +942,24 @@ export function createMemoryStore(inputConfig = {}) {
       updatedAt: isoDate(digest.updatedAt),
       createdAt: isoDate(digest.createdAt),
       turns: digest.turns,
-      ...extra,
+      ...llm === null ? {} : {
+        llmExtracted: true,
+        ...llmModel ? { llmModel } : {},
+        ...llm.outcome ? { outcome: llm.outcome } : {},
+      },
+      ...stateExtra,
     };
     saveState(state);
     return { sessionId: digest.sessionId, file, path: path.join(root, file), title: digest.title };
+  }
+
+  function recordLlm(kind, data) {
+    const state = loadState();
+    state.llm = {
+      ...(state.llm && typeof state.llm === 'object' ? state.llm : {}),
+      [kind]: data,
+    };
+    saveState(state);
   }
 
   function addNote(input = {}) {
@@ -811,7 +1043,7 @@ export function createMemoryStore(inputConfig = {}) {
       'Updating memories:',
       '- Update memory ONLY when the user explicitly asks to remember, forget, or correct something.',
       '- Use memory_note to append a small note under notes/; do not edit generated memory files directly.',
-      '- To rebuild from existing sessions, use memory_ingest; to inspect counts and paths, use memory_status.',
+      '- Use memory_consolidate to run model-based memory merging; to rebuild from existing sessions, use memory_ingest; to inspect counts and paths, use memory_status.',
       '',
       `Current workspace: ${workspace}`,
       '',
@@ -993,6 +1225,7 @@ export function createMemoryStore(inputConfig = {}) {
         continue;
       }
       const written = writeSessionSummary(digest, { sourceMtimeMs: candidate.mtimeMs });
+      if (typeof input.onDigest === 'function') input.onDigest(digest);
       processed += 1;
       sessions.push({ sessionId: digest.sessionId, file: written.file, cwd: digest.cwd, title: digest.title });
     }
@@ -1018,7 +1251,11 @@ export function createMemoryStore(inputConfig = {}) {
     status,
     renderPrompt,
     readSummary,
+    readConsolidated,
+    consolidationInput,
+    saveConsolidated,
     writeSessionSummary,
+    recordLlm,
     addNote,
     search,
     read,

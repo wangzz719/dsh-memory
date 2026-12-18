@@ -4,6 +4,7 @@
  */
 
 import { createMemoryStore, digestEvents } from './memory.mjs';
+import { createMemoryEnhancer } from './llm.mjs';
 
 export const name = 'dsh-memory';
 export const inject = ['tools', 'systemPrompt'];
@@ -27,7 +28,19 @@ function agentCwd(ctx, exec) {
   return process.cwd();
 }
 
-function summarizeLiveSession(store, session) {
+function agentSession(ctx, exec) {
+  try {
+    const id = exec?.agent?.id;
+    if (id && typeof ctx.get === 'function') {
+      return ctx.get('sessions')?.get?.(id) ?? null;
+    }
+  } catch {
+    // Session lookup is optional; callers fall back to the default route.
+  }
+  return null;
+}
+
+function summarizeLiveSession(store, enhancer, session) {
   if (!store.config.autoSummarize) return;
   const header = session?.header;
   if (!header?.cwd) return;
@@ -42,9 +55,10 @@ function summarizeLiveSession(store, session) {
   if (digest.userRequests.length === 0) return;
   store.writeSessionSummary(digest);
   store.consolidate();
+  enhancer.scheduleExtract(digest, session);
 }
 
-function createTools(store, ctx) {
+function createTools(store, ctx, enhancer) {
   return [
     {
       name: 'memory_search',
@@ -115,7 +129,7 @@ function createTools(store, ctx) {
       timeoutMs: 15000,
       isConcurrencySafe: () => true,
       async execute() {
-        return JSON.stringify(store.status(), null, 2);
+        return JSON.stringify({ ...store.status(), llmRuntime: enhancer.status() }, null, 2);
       },
     },
     {
@@ -144,13 +158,14 @@ function createTools(store, ctx) {
           cwd: agentCwd(ctx, exec),
           sessionId: exec?.agent?.id,
         });
+        result.llmScheduled = enhancer.scheduleConsolidate(800, agentSession(ctx, exec));
         return JSON.stringify(result, null, 2);
       },
     },
     {
       name: 'memory_ingest',
       host: 'independent',
-      description: 'Summarize existing DSH session logs into rollout summaries and rebuild the memory summary/registry. Defaults to recent sessions in the current workspace.',
+      description: 'Summarize existing DSH session logs into rollout summaries and rebuild the memory summary/registry. Uses model extraction by default when an LLM route is available; pass useLlm=false for deterministic-only ingestion.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -160,17 +175,72 @@ function createTools(store, ctx) {
           maxSessions: { type: 'integer', description: 'Maximum sessions to summarize in this run (default 20, max 200).' },
           maxAgeDays: { type: 'integer', description: 'Only scan session logs modified within this many days (default 30).' },
           force: { type: 'boolean', description: 'Re-summarize sessions that were already processed.' },
+          useLlm: { type: 'boolean', description: 'Use model extraction for processed sessions (default true); false keeps deterministic digests only.' },
         },
       },
       output: TEXT_OUTPUT,
-      timeoutMs: 120000,
+      timeoutMs: 300000,
       async execute(args = {}, exec) {
+        const useLlm = args.useLlm !== false;
+        const session = agentSession(ctx, exec);
+        const digests = [];
         const result = store.ingestSessions({
           scope: args.scope,
           cwd: args.cwd || agentCwd(ctx, exec),
           maxSessions: args.maxSessions,
           maxAgeDays: args.maxAgeDays,
           force: args.force,
+          onDigest: digest => digests.push(digest),
+        });
+        if (useLlm && digests.length > 0) {
+          if (!enhancer.status().canExtract) {
+            result.llm = { requested: true, extracted: 0, failed: 0, error: 'LLM extraction is unavailable or disabled' };
+          } else {
+            let extracted = 0;
+            const errors = [];
+            for (const digest of digests) {
+              try {
+                await enhancer.extractSession(digest, session);
+                extracted += 1;
+              } catch (error) {
+                errors.push({ sessionId: digest.sessionId, error: error?.message || String(error) });
+              }
+            }
+            let consolidated = null;
+            if (extracted > 0) consolidated = await enhancer.consolidateNow({ useLlm: true, session });
+            result.llm = {
+              requested: true,
+              extracted,
+              failed: errors.length,
+              errors: errors.slice(0, 10),
+              ...consolidated === null ? {} : {
+                consolidated: { ok: consolidated.ok, model: consolidated.model, error: consolidated.error },
+              },
+            };
+          }
+        } else {
+          result.llm = { requested: useLlm, extracted: 0 };
+        }
+        return JSON.stringify(result, null, 2);
+      },
+    },
+    {
+      name: 'memory_consolidate',
+      host: 'independent',
+      description: 'Run model-based consolidation of persistent memory from explicit notes and recent session extracts into memory_summary.md, MEMORY.md, and consolidated.json. Falls back to deterministic consolidation when the model is unavailable or fails.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          useLlm: { type: 'boolean', description: 'Use model consolidation (default true); false rebuilds deterministic files only.' },
+        },
+      },
+      output: TEXT_OUTPUT,
+      timeoutMs: 300000,
+      async execute(args = {}, exec) {
+        const result = await enhancer.consolidateNow({
+          useLlm: args.useLlm !== false,
+          session: agentSession(ctx, exec),
         });
         return JSON.stringify(result, null, 2);
       },
@@ -181,6 +251,7 @@ function createTools(store, ctx) {
 export function apply(ctx, config = {}) {
   const store = createMemoryStore(config);
   store.init();
+  const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
 
   const disposeSection = ctx.systemPrompt.section({
@@ -192,7 +263,7 @@ export function apply(ctx, config = {}) {
   });
   if (typeof disposeSection === 'function') cleanups.push(disposeSection);
 
-  for (const tool of createTools(store, ctx)) {
+  for (const tool of createTools(store, ctx, enhancer)) {
     const dispose = ctx.tools.register(tool);
     if (typeof dispose === 'function') cleanups.push(dispose);
   }
@@ -201,7 +272,7 @@ export function apply(ctx, config = {}) {
     const disposeTurnEnd = ctx.on('session/event', (session, event) => {
       if (event?.type !== 'turn/end') return;
       try {
-        summarizeLiveSession(store, session);
+        summarizeLiveSession(store, enhancer, session);
       } catch (error) {
         store.recordError(`live summary: ${error?.message || error}`);
       }
@@ -210,13 +281,15 @@ export function apply(ctx, config = {}) {
 
     const disposeDisposed = ctx.on('session/disposed', (session) => {
       try {
-        summarizeLiveSession(store, session);
+        summarizeLiveSession(store, enhancer, session);
       } catch (error) {
         store.recordError(`disposed summary: ${error?.message || error}`);
       }
     });
     if (typeof disposeDisposed === 'function') cleanups.push(disposeDisposed);
   }
+
+  cleanups.push(() => enhancer.close());
 
   return () => {
     for (const cleanup of cleanups.reverse()) {

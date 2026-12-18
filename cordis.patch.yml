@@ -4,3 +4,5 @@
       config:
         maxSummaryChars: 12000
         autoSummarize: true
+        llmExtract: true
+        llmConsolidate: true
