@@ -63,14 +63,14 @@ function createTools(store, ctx, enhancer) {
     {
       name: 'memory_search',
       host: 'independent',
-      description: 'Search the DSH persistent memory files (registry, session summaries, explicit notes, raw digests) for literal substring matches. Returns file paths, line numbers, and matching lines.',
+      description: 'Search the DSH persistent memory files (registry, session summaries, explicit notes, raw digests, imported snapshots) for literal substring matches. Returns file paths, line numbers, and matching lines.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['query'],
         properties: {
           query: { type: 'string', description: 'Literal query; all whitespace-separated terms must appear on the same line.' },
-          scope: { type: 'string', enum: ['all', 'registry', 'summary', 'summaries', 'notes', 'raw'], description: 'Optional file scope; defaults to all.' },
+          scope: { type: 'string', enum: ['all', 'registry', 'summary', 'summaries', 'notes', 'raw', 'imports'], description: 'Optional file scope; defaults to all.' },
           limit: { type: 'integer', description: 'Maximum results to return (default 20, max 100).' },
         },
       },
