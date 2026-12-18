@@ -1,0 +1,13 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="7" y="7" width="22" height="22" rx="5" stroke="url(#memory-ring)" stroke-width="2.5" />
+  <path d="M12.5 13.5H23.5M12.5 18H23.5M12.5 22.5H19" stroke="#658EFF" stroke-width="2.2" stroke-linecap="round" />
+  <circle cx="26" cy="26" r="4" fill="#41E1AC" />
+  <path d="M24.4 26L25.5 27.1L27.7 24.9" stroke="#0B1220" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+  <defs>
+    <linearGradient id="memory-ring" x1="7" y1="7" x2="29" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#41E1AC" />
+      <stop offset="0.65" stop-color="#658EFF" />
+      <stop offset="1" stop-color="#41E1AC" />
+    </linearGradient>
+  </defs>
+</svg>

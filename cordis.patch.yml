@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-memory
+      name: '@local/dsh-memory'
+      config:
+        maxSummaryChars: 12000
+        autoSummarize: true
