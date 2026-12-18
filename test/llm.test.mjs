@@ -69,7 +69,7 @@ const CONSOLIDATE_JSON = JSON.stringify({
 
 test('extractSession calls the model and writes an LLM-extracted rollout summary', async () => {
   const root = tempRoot();
-  const store = createMemoryStore({ rootPath: root });
+  const store = createMemoryStore({ rootPath: root, sessionMemory: true });
   store.init();
   const { ctx, calls } = makeCtx([EXTRACT_JSON]);
   const enhancer = createMemoryEnhancer({ store, ctx });
@@ -148,6 +148,7 @@ test('configured extract route overrides session and default routes', async () =
   const root = tempRoot();
   const store = createMemoryStore({
     rootPath: root,
+    sessionMemory: true,
     extractProvider: 'configured-provider',
     extractModel: 'configured-model',
   });
@@ -187,7 +188,7 @@ test('plugin apply schedules model extraction after a live turn ends', async () 
       return () => {};
     },
   };
-  const cleanup = apply(ctx, { rootPath: root });
+  const cleanup = apply(ctx, { rootPath: root, sessionMemory: true });
   try {
     assert.ok(tools.has('memory_consolidate'));
     const session = {

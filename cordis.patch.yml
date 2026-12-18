@@ -3,6 +3,9 @@
       name: '@local/dsh-memory'
       config:
         maxSummaryChars: 12000
+        sessionMemory: true
         autoSummarize: true
         llmExtract: true
         llmConsolidate: true
+        maxLlmInputChars: 80000
+        maxImportChars: 25000

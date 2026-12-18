@@ -30,7 +30,7 @@ Rules:
 - If a field has no content, use an empty array (or "unknown" for outcome).`;
 
 const CONSOLIDATE_SYSTEM = `You merge persistent memory for an AI agent across sessions.
-You receive previous consolidated memory, explicit user notes, and recent session extracts.
+You receive previous consolidated memory, imported external memory snapshots, explicit user notes, and recent session extracts.
 Return ONLY valid JSON (no markdown fences) with this exact shape:
 {
   "profile": "2-4 sentences describing the user's role, domains, working style and values",
@@ -132,13 +132,25 @@ function buildExtractPrompt(digest, maxChars) {
 }
 
 function buildConsolidatePrompt(input, config) {
-  const { previous, notes, summaries } = input;
+  const { previous, notes, summaries, imports = [] } = input;
   const lines = [
     'Previous consolidated memory (JSON):',
     previous ? JSON.stringify(previous, null, 2) : '(none)',
     '',
-    'Explicit user notes (newest first):',
+    'Imported external memory snapshots:',
   ];
+  if (imports.length === 0) lines.push('(none)');
+  else {
+    for (const item of imports) {
+      lines.push(`### import ${item.name} (source: ${item.source || 'unknown'})`);
+      if (item.summary) lines.push('memory_summary.md excerpt:', item.summary, '');
+      if (item.registry) lines.push('MEMORY.md excerpt:', item.registry, '');
+    }
+  }
+  lines.push(
+    '',
+    'Explicit user notes (newest first):',
+  );
   const noteSlice = notes.slice(0, config.maxLlmNotes);
   if (noteSlice.length === 0) lines.push('(none)');
   else {

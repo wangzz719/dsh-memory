@@ -75,7 +75,7 @@ test('init creates layout and renders a prompt with the summary', () => {
 
 test('session digest writes a summary and consolidates into registry and raw memories', () => {
   const root = tempRoot();
-  const store = createMemoryStore({ rootPath: root });
+  const store = createMemoryStore({ rootPath: root, sessionMemory: true });
   store.init();
   const header = { id: 'session-1', cwd: '/tmp/ws', createdAt: 1700000000000 };
   const digest = digestEvents('session-1', header, sampleEvents(), store.config);
@@ -190,6 +190,51 @@ test('ingest reads compressed DSH session logs, skips subagents, and is incremen
   assert.ok(second.skipped >= 1);
 });
 
+test('importDirectory copies selected snapshot files and exposes them to search and consolidation', () => {
+  const root = tempRoot();
+  const source = path.join(root, 'source-memory');
+  fs.mkdirSync(path.join(source, 'rollout_summaries'), { recursive: true });
+  fs.mkdirSync(path.join(source, 'extensions/ad_hoc/notes'), { recursive: true });
+  fs.mkdirSync(path.join(source, 'skills/demo-skill'), { recursive: true });
+  fs.mkdirSync(path.join(source, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'memory_summary.md'), '# Trae summary\n- imported preference marker\n');
+  fs.writeFileSync(path.join(source, 'MEMORY.md'), '# Trae registry\n- imported reusable marker\n');
+  fs.writeFileSync(path.join(source, 'rollout_summaries/session.md'), '# Session recap should not sync\n');
+  fs.writeFileSync(path.join(source, 'extensions/ad_hoc/notes/note.md'), '# Note\n- imported note marker\n');
+  fs.writeFileSync(path.join(source, 'skills/demo-skill/SKILL.md'), '# Demo skill\n');
+  fs.writeFileSync(path.join(source, '.git/config'), 'ignored\n');
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory') });
+  store.init();
+  const manifest = store.importDirectory({
+    name: 'traecli',
+    source,
+    include: ['memory_summary.md', 'MEMORY.md', 'extensions/ad_hoc', 'skills'],
+  });
+  assert.equal(manifest.name, 'traecli');
+  assert.equal(manifest.counts.notes, 1);
+  assert.equal(manifest.counts.rolloutSummaries, 0);
+  assert.equal(manifest.counts.skills, 1);
+  assert.ok(manifest.checksums['memory_summary.md']);
+  const dest = path.join(root, 'memory', 'imports', 'traecli');
+  assert.ok(fs.existsSync(path.join(dest, 'manifest.json')));
+  assert.ok(fs.existsSync(path.join(dest, 'memory_summary.md')));
+  assert.ok(fs.existsSync(path.join(dest, 'extensions/ad_hoc/notes/note.md')));
+  assert.ok(fs.existsSync(path.join(dest, 'skills/demo-skill/SKILL.md')));
+  assert.equal(fs.existsSync(path.join(dest, 'rollout_summaries')), false);
+  assert.equal(fs.existsSync(path.join(dest, '.git')), false);
+  const search = store.search({ query: 'imported reusable marker', scope: 'imports' });
+  assert.ok(search.results.some(hit => hit.path === 'imports/traecli/MEMORY.md'));
+  const summary = fs.readFileSync(path.join(root, 'memory', 'memory_summary.md'), 'utf8');
+  assert.match(summary, /## Imported Memory/);
+  assert.match(summary, /traecli/);
+  const registry = fs.readFileSync(path.join(root, 'memory', 'MEMORY.md'), 'utf8');
+  assert.match(registry, /## Imports/);
+  const input = store.consolidationInput();
+  assert.equal(input.imports.length, 1);
+  assert.match(input.imports[0].summary, /imported preference marker/);
+  assert.match(input.imports[0].registry, /imported reusable marker/);
+});
+
 test('plugin apply registers tools and section and summarizes a live session on turn end', async () => {
   const root = tempRoot();
   const tools = new Map();
@@ -215,7 +260,7 @@ test('plugin apply registers tools and section and summarizes a live session on 
       return () => {};
     },
   };
-  const cleanup = apply(ctx, { rootPath: root, maxSummaryChars: 4000 });
+  const cleanup = apply(ctx, { rootPath: root, maxSummaryChars: 4000, sessionMemory: true });
   try {
     for (const toolName of ['memory_search', 'memory_read', 'memory_list', 'memory_status', 'memory_note', 'memory_ingest']) {
       assert.ok(tools.has(toolName), `missing tool ${toolName}`);

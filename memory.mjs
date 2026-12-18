@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 
 export const DEFAULT_MAX_SUMMARY_CHARS = 12000;
 export const DEFAULT_MAX_SEARCH_RESULTS = 20;
@@ -63,7 +64,8 @@ export function resolveMemoryConfig(input = {}) {
     maxAssistantOutcomes: positiveInt(raw.maxAssistantOutcomes, 20, 1, 200, 'maxAssistantOutcomes'),
     maxUserRequestChars: positiveInt(raw.maxUserRequestChars, 600, 80, 4000, 'maxUserRequestChars'),
     maxAssistantChars: positiveInt(raw.maxAssistantChars, 1200, 80, 8000, 'maxAssistantChars'),
-    autoSummarize: raw.autoSummarize !== false,
+    sessionMemory: raw.sessionMemory !== false,
+    autoSummarize: raw.sessionMemory !== false && raw.autoSummarize !== false,
     llmExtract: raw.llmExtract !== false,
     llmConsolidate: raw.llmConsolidate !== false,
     extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
@@ -76,6 +78,7 @@ export function resolveMemoryConfig(input = {}) {
     maxLlmInputChars: positiveInt(raw.maxLlmInputChars, 40000, 2000, 400000, 'maxLlmInputChars'),
     maxLlmSummaries: positiveInt(raw.maxLlmSummaries, 12, 1, 100, 'maxLlmSummaries'),
     maxLlmNotes: positiveInt(raw.maxLlmNotes, 40, 1, 500, 'maxLlmNotes'),
+    maxImportChars: positiveInt(raw.maxImportChars, 30000, 1000, 200000, 'maxImportChars'),
   });
 }
 
@@ -497,6 +500,39 @@ function listFiles(dir, suffix) {
     .sort();
 }
 
+function walkFiles(dir, predicate, options = {}) {
+  const maxDepth = options.maxDepth ?? 8;
+  const maxFiles = options.maxFiles ?? 2000;
+  const skip = options.skip ?? new Set(['.git', '.DS_Store']);
+  const output = [];
+  const visit = (current, depth) => {
+    if (depth > maxDepth || output.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (skip.has(entry.name)) continue;
+      if (output.length >= maxFiles) return;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) visit(full, depth + 1);
+      else if (entry.isFile() && predicate(full, entry.name)) output.push(full);
+    }
+  };
+  visit(dir, 0);
+  return output;
+}
+
+function sha256File(file) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
 export function createMemoryStore(inputConfig = {}) {
   const config = resolveMemoryConfig(inputConfig);
   const root = config.rootPath;
@@ -508,6 +544,7 @@ export function createMemoryStore(inputConfig = {}) {
     consolidated: path.join(root, 'consolidated.json'),
     summaries: path.join(root, 'rollout_summaries'),
     notes: path.join(root, 'notes'),
+    imports: path.join(root, 'imports'),
     state: path.join(root, 'state.json'),
     errors: path.join(root, 'errors.log'),
   };
@@ -681,24 +718,38 @@ export function createMemoryStore(inputConfig = {}) {
         }
       }
     }
-    lines.push('## Recent Sessions', '');
-    const recent = summaries.slice(0, config.maxSummarySessions);
-    if (recent.length === 0) lines.push('(none)');
-    else {
-      const grouped = new Map();
-      for (const summary of recent) {
-        const key = summary.cwd || 'unknown';
-        if (!grouped.has(key)) grouped.set(key, []);
-        grouped.get(key).push(summary);
-      }
-      for (const cwd of [...grouped.keys()].sort()) {
-        lines.push(`### ${cwd}`, '');
-        for (const summary of grouped.get(cwd)) {
-          const request = summary.task ? collapse(summary.task, 180) : summary.userRequests[0] ? collapse(summary.userRequests[0], 180) : 'no user request';
-          const outcome = summary.outcome ? `; outcome: ${summary.outcome}` : '';
-          lines.push(`- [${dateOnly(summary.date)}] ${collapse(summary.title, 160)} — ${request} (${summary.turns} turns${outcome}; summary: ${summary.file})`);
+    if (config.sessionMemory) {
+      lines.push('## Recent Sessions', '');
+      const recent = summaries.slice(0, config.maxSummarySessions);
+      if (recent.length === 0) lines.push('(none)');
+      else {
+        const grouped = new Map();
+        for (const summary of recent) {
+          const key = summary.cwd || 'unknown';
+          if (!grouped.has(key)) grouped.set(key, []);
+          grouped.get(key).push(summary);
         }
-        lines.push('');
+        for (const cwd of [...grouped.keys()].sort()) {
+          lines.push(`### ${cwd}`, '');
+          for (const summary of grouped.get(cwd)) {
+            const request = summary.task ? collapse(summary.task, 180) : summary.userRequests[0] ? collapse(summary.userRequests[0], 180) : 'no user request';
+            const outcome = summary.outcome ? `; outcome: ${summary.outcome}` : '';
+            lines.push(`- [${dateOnly(summary.date)}] ${collapse(summary.title, 160)} — ${request} (${summary.turns} turns${outcome}; summary: ${summary.file})`);
+          }
+          lines.push('');
+        }
+      }
+    }
+    const imports = readImports();
+    lines.push('', '## Imported Memory', '');
+    if (imports.length === 0) lines.push('(none)');
+    else {
+      for (const item of imports) {
+        const counts = item.counts || {};
+        lines.push(`- ${item.name} (source: ${item.source || 'unknown'}; imported_at: ${item.importedAt || 'unknown'}; files: ${item.files ?? '?'}; notes: ${counts.notes ?? 0}; rollout_summaries: ${counts.rolloutSummaries ?? 0}; skills: ${counts.skills ?? 0})`);
+        const keyFiles = Array.isArray(item.keyFiles) ? item.keyFiles.slice(0, 6) : [];
+        if (keyFiles.length) lines.push(`  - key files: ${keyFiles.join(', ')}`);
+        lines.push(`  - search with memory_search scope=imports; read files under imports/${item.name}/`);
       }
     }
     return `${lines.join('\n').trimEnd()}\n`;
@@ -757,47 +808,93 @@ export function createMemoryStore(inputConfig = {}) {
         lines.push('', truncateKeepingLines(note.content, 4000), '');
       }
     }
-    lines.push('## Sessions', '');
-    if (summaries.length === 0) lines.push('(none)');
-    else {
-      const grouped = new Map();
-      for (const summary of summaries) {
-        const key = summary.cwd || 'unknown';
-        if (!grouped.has(key)) grouped.set(key, []);
-        grouped.get(key).push(summary);
-      }
-      for (const cwd of [...grouped.keys()].sort()) {
-        lines.push(`### ${cwd}`, '');
-        for (const summary of grouped.get(cwd)) {
-          lines.push(`#### ${collapse(summary.title, 200)}`, '');
-          lines.push(`- session_id: ${summary.sessionId}`);
-          lines.push(`- updated_at: ${isoDate(summary.date)}`);
-          lines.push(`- summary: ${summary.file}`);
-          if (summary.task) lines.push(`- task: ${collapse(summary.task, 400)}`);
-          if (summary.outcome) lines.push(`- outcome: ${summary.outcome}`);
-          if (summary.llmExtracted) lines.push('- extracted_by: model');
-          if (summary.userRequests.length) {
-            lines.push(`- user requests: ${summary.userRequests.slice(0, 5).map(item => collapse(item, 220)).join(' | ')}`);
+    if (config.sessionMemory) {
+      lines.push('## Sessions', '');
+      if (summaries.length === 0) lines.push('(none)');
+      else {
+        const grouped = new Map();
+        for (const summary of summaries) {
+          const key = summary.cwd || 'unknown';
+          if (!grouped.has(key)) grouped.set(key, []);
+          grouped.get(key).push(summary);
+        }
+        for (const cwd of [...grouped.keys()].sort()) {
+          lines.push(`### ${cwd}`, '');
+          for (const summary of grouped.get(cwd)) {
+            lines.push(`#### ${collapse(summary.title, 200)}`, '');
+            lines.push(`- session_id: ${summary.sessionId}`);
+            lines.push(`- updated_at: ${isoDate(summary.date)}`);
+            lines.push(`- summary: ${summary.file}`);
+            if (summary.task) lines.push(`- task: ${collapse(summary.task, 400)}`);
+            if (summary.outcome) lines.push(`- outcome: ${summary.outcome}`);
+            if (summary.llmExtracted) lines.push('- extracted_by: model');
+            if (summary.userRequests.length) {
+              lines.push(`- user requests: ${summary.userRequests.slice(0, 5).map(item => collapse(item, 220)).join(' | ')}`);
+            }
+            if (summary.assistantOutcomes.length) {
+              lines.push(`- assistant outcomes: ${summary.assistantOutcomes.slice(-3).map(item => collapse(item, 260)).join(' | ')}`);
+            }
+            if (summary.preferenceSignals.length) {
+              lines.push(`- preference signals: ${summary.preferenceSignals.slice(0, 8).map(item => collapse(item, 260)).join(' | ')}`);
+            }
+            if (summary.reusableKnowledge.length) {
+              lines.push(`- reusable knowledge: ${summary.reusableKnowledge.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
+            }
+            if (summary.failures.length) {
+              lines.push(`- failures: ${summary.failures.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
+            }
+            if (summary.tools.length) lines.push(`- tools: ${summary.tools.join(', ')}`);
+            if (summary.files.length) lines.push(`- files: ${summary.files.slice(0, 20).join(', ')}`);
+            lines.push('');
           }
-          if (summary.assistantOutcomes.length) {
-            lines.push(`- assistant outcomes: ${summary.assistantOutcomes.slice(-3).map(item => collapse(item, 260)).join(' | ')}`);
-          }
-          if (summary.preferenceSignals.length) {
-            lines.push(`- preference signals: ${summary.preferenceSignals.slice(0, 8).map(item => collapse(item, 260)).join(' | ')}`);
-          }
-          if (summary.reusableKnowledge.length) {
-            lines.push(`- reusable knowledge: ${summary.reusableKnowledge.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
-          }
-          if (summary.failures.length) {
-            lines.push(`- failures: ${summary.failures.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
-          }
-          if (summary.tools.length) lines.push(`- tools: ${summary.tools.join(', ')}`);
-          if (summary.files.length) lines.push(`- files: ${summary.files.slice(0, 20).join(', ')}`);
-          lines.push('');
         }
       }
     }
+    const imports = readImports();
+    lines.push('## Imports', '');
+    if (imports.length === 0) lines.push('(none)');
+    else {
+      for (const item of imports) {
+        lines.push(`### imports/${item.name}`, '');
+        lines.push(`- source: ${item.source || 'unknown'}`);
+        lines.push(`- imported_at: ${item.importedAt || 'unknown'}`);
+        lines.push(`- files: ${item.files ?? '?'} (${item.bytes ?? '?'} bytes)`);
+        const counts = item.counts || {};
+        lines.push(`- counts: notes=${counts.notes ?? 0}, rollout_summaries=${counts.rolloutSummaries ?? 0}, skills=${counts.skills ?? 0}`);
+        if (Array.isArray(item.keyFiles) && item.keyFiles.length) {
+          lines.push(`- key files: ${item.keyFiles.join(', ')}`);
+        }
+        if (item.checksums && Object.keys(item.checksums).length) {
+          const entries = Object.entries(item.checksums).slice(0, 8);
+          lines.push(`- checksums: ${entries.map(([key, value]) => `${key}=${String(value).slice(0, 12)}`).join(', ')}`);
+        }
+        lines.push('');
+      }
+    }
     return `${lines.join('\n').trimEnd()}\n`;
+  }
+
+  function readImports() {
+    if (!fs.existsSync(paths.imports)) return [];
+    const result = [];
+    let entries;
+    try {
+      entries = fs.readdirSync(paths.imports, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const manifestPath = path.join(paths.imports, entry.name, 'manifest.json');
+      try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        result.push({ name: entry.name, ...manifest });
+      } catch {
+        // Directories without a manifest are still searchable but not listed.
+      }
+    }
+    result.sort((a, b) => String(b.importedAt || '').localeCompare(String(a.importedAt || '')) || a.name.localeCompare(b.name));
+    return result;
   }
 
   function buildRaw(summaries) {
@@ -827,10 +924,27 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function consolidationInput() {
+    const imports = readImports().map(item => {
+      const base = path.join(paths.imports, item.name);
+      const readExcerpt = relative => {
+        try {
+          return fs.readFileSync(path.join(base, relative), 'utf8').slice(0, config.maxImportChars);
+        } catch {
+          return '';
+        }
+      };
+      return {
+        name: item.name,
+        source: item.source || '',
+        summary: readExcerpt('memory_summary.md'),
+        registry: readExcerpt('MEMORY.md'),
+      };
+    }).filter(item => item.summary || item.registry);
     return {
       previous: readConsolidated(),
       notes: readNotes(),
-      summaries: readSummaries(),
+      summaries: config.sessionMemory ? readSummaries() : [],
+      imports,
     };
   }
 
@@ -885,6 +999,7 @@ export function createMemoryStore(inputConfig = {}) {
       root,
       sessionsRoot: config.sessionsRoot,
       autoSummarize: config.autoSummarize,
+      sessionMemory: config.sessionMemory,
       maxSummaryChars: config.maxSummaryChars,
       llmExtract: config.llmExtract,
       llmConsolidate: config.llmConsolidate,
@@ -902,6 +1017,14 @@ export function createMemoryStore(inputConfig = {}) {
       rawBytes: sizeOf(paths.raw),
       hasConsolidated: Boolean(consolidated),
       consolidatedBytes: sizeOf(paths.consolidated),
+      imports: readImports().map(item => ({
+        name: item.name,
+        source: item.source,
+        importedAt: item.importedAt,
+        files: item.files,
+        bytes: item.bytes,
+        counts: item.counts,
+      })),
       llm: state.llm || null,
       lastConsolidatedAt: state.lastConsolidatedAt,
       files: {
@@ -911,6 +1034,7 @@ export function createMemoryStore(inputConfig = {}) {
         consolidated: paths.consolidated,
         notes: paths.notes,
         summaries: paths.summaries,
+        imports: paths.imports,
       },
     };
   }
@@ -993,6 +1117,94 @@ export function createMemoryStore(inputConfig = {}) {
     return { ok: true, file: `notes/${name}`, path: path.join(paths.notes, name), kind, tags, consolidated };
   }
 
+  function importDirectory(input = {}) {
+    ensureLayout();
+    const name = String(input.name || '').trim().replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (!name) throw new Error('import name must be non-empty');
+    if (typeof input.source !== 'string' || !input.source.trim()) throw new Error('import source directory is required');
+    const source = path.resolve(expandHome(input.source.trim()));
+    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) {
+      throw new Error(`import source is not a directory: ${source}`);
+    }
+    const include = Array.isArray(input.include) && input.include.length > 0 ? input.include : ['.'];
+    const exclude = new Set(Array.isArray(input.exclude) ? input.exclude : []);
+    const dest = path.join(paths.imports, name);
+    const temp = path.join(paths.imports, `${name}.tmp-${process.pid}-${Date.now()}`);
+    ensureDir(paths.imports);
+    fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
+    let files = 0;
+    let bytes = 0;
+    const copyPath = relative => {
+      const src = path.join(source, relative);
+      if (!fs.existsSync(src)) return;
+      const normalized = relative.split(path.sep).join('/');
+      if (exclude.has(normalized)) return;
+      const stat = fs.statSync(src);
+      if (stat.isDirectory()) {
+        for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+          if (entry.name === '.git' || entry.name === '.DS_Store' || exclude.has(entry.name)) continue;
+          copyPath(path.join(relative, entry.name));
+        }
+        return;
+      }
+      if (!stat.isFile()) return;
+      const dst = path.join(temp, relative);
+      ensureDir(path.dirname(dst));
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, 0o600);
+      files += 1;
+      bytes += stat.size;
+    };
+    try {
+      for (const relative of include) copyPath(relative);
+      const countFiles = relative => {
+        const target = path.join(temp, relative);
+        if (!fs.existsSync(target)) return 0;
+        if (fs.statSync(target).isFile()) return 1;
+        return walkFiles(target, () => true).length;
+      };
+      const skillsDir = path.join(temp, 'skills');
+      const skills = fs.existsSync(skillsDir)
+        ? fs.readdirSync(skillsDir, { withFileTypes: true }).filter(entry => entry.isDirectory()).length
+        : 0;
+      const keyFiles = [];
+      for (const candidate of ['memory_summary.md', 'MEMORY.md', 'raw_memories.md', 'extensions/ad_hoc/notes', 'rollout_summaries', 'skills']) {
+        if (fs.existsSync(path.join(temp, candidate))) keyFiles.push(candidate);
+      }
+      const checksums = {};
+      for (const file of ['memory_summary.md', 'MEMORY.md', 'raw_memories.md']) {
+        const target = path.join(temp, file);
+        if (fs.existsSync(target)) checksums[file] = sha256File(target);
+      }
+      const manifest = {
+        name,
+        source,
+        importedAt: new Date().toISOString(),
+        files,
+        bytes,
+        counts: {
+          notes: countFiles('extensions/ad_hoc/notes'),
+          rolloutSummaries: countFiles('rollout_summaries'),
+          skills,
+        },
+        keyFiles,
+        checksums,
+      };
+      writeAtomic(path.join(temp, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true });
+      fs.renameSync(temp, dest);
+      consolidate();
+      return manifest;
+    } catch (error) {
+      try {
+        fs.rmSync(temp, { recursive: true, force: true });
+      } catch {
+        // Keep the original import error.
+      }
+      throw error;
+    }
+  }
+
   function renderPrompt(cwd) {
     const summary = readSummary() || 'No memory has been recorded yet.';
     const injected = truncateMiddle(summary, config.maxSummaryChars);
@@ -1010,6 +1222,7 @@ export function createMemoryStore(inputConfig = {}) {
       `- ${paths.summaries}/ (per-session recaps and evidence)`,
       `- ${paths.notes}/ (append-only explicit user notes)`,
       `- ${paths.raw} (merged session digests)`,
+      `- ${paths.imports}/ (imported external memory snapshots; searchable with memory_search scope=imports)`,
       '',
       'Decision boundary:',
       '- Skip memory only for clearly self-contained requests (time/date, trivial translation, one-line shell command, simple formatting).',
@@ -1017,7 +1230,7 @@ export function createMemoryStore(inputConfig = {}) {
       '',
       'Quick memory pass:',
       '1. Skim MEMORY_SUMMARY below and extract task-relevant keywords.',
-      '2. Search MEMORY.md with memory_search (or normal file tools) using those keywords.',
+      '2. Search MEMORY.md and imported memory snapshots with memory_search (or normal file tools) using those keywords.',
       '3. Only if MEMORY.md points to a relevant file, open 1-2 files under rollout_summaries/ or notes/ with memory_read.',
       '4. If there are no relevant hits, stop memory lookup and continue normally.',
       'Keep the lookup lightweight (ideally <= 4-6 steps).',
@@ -1060,7 +1273,7 @@ export function createMemoryStore(inputConfig = {}) {
     const query = typeof input.query === 'string' ? input.query.trim() : '';
     if (!query) throw new Error('memory_search query must be non-empty');
     if (query.includes('\0')) throw new Error('memory_search query must not contain NUL');
-    const scope = ['all', 'registry', 'summary', 'summaries', 'notes', 'raw'].includes(input.scope) ? input.scope : 'all';
+    const scope = ['all', 'registry', 'summary', 'summaries', 'notes', 'raw', 'imports'].includes(input.scope) ? input.scope : 'all';
     const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 100) : DEFAULT_MAX_SEARCH_RESULTS;
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     const files = [];
@@ -1071,11 +1284,18 @@ export function createMemoryStore(inputConfig = {}) {
     if (scope === 'all' || scope === 'registry') add('MEMORY.md');
     if (scope === 'all' || scope === 'summary') add('memory_summary.md');
     if (scope === 'all' || scope === 'raw') add('raw_memories.md');
-    if (scope === 'all' || scope === 'summaries') {
+    if (scope === 'summaries' || (scope === 'all' && config.sessionMemory)) {
       for (const name of listFiles(paths.summaries, '.md')) files.push({ rel: `rollout_summaries/${name}`, abs: path.join(paths.summaries, name) });
     }
     if (scope === 'all' || scope === 'notes') {
       for (const name of listFiles(paths.notes, '.md')) files.push({ rel: `notes/${name}`, abs: path.join(paths.notes, name) });
+    }
+    if (scope === 'all' || scope === 'imports') {
+      if (fs.existsSync(paths.imports)) {
+        for (const abs of walkFiles(paths.imports, (_file, name) => name.endsWith('.md'))) {
+          files.push({ rel: path.relative(root, abs).split(path.sep).join('/'), abs });
+        }
+      }
     }
     const results = [];
     let total = 0;
@@ -1258,6 +1478,7 @@ export function createMemoryStore(inputConfig = {}) {
     writeSessionSummary,
     recordLlm,
     addNote,
+    importDirectory,
     search,
     read,
     list,

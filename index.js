@@ -59,7 +59,7 @@ function summarizeLiveSession(store, enhancer, session) {
 }
 
 function createTools(store, ctx, enhancer) {
-  return [
+  const tools = [
     {
       name: 'memory_search',
       host: 'independent',
@@ -246,6 +246,7 @@ function createTools(store, ctx, enhancer) {
       },
     },
   ];
+  return store.config.sessionMemory ? tools : tools.filter(tool => tool.name !== 'memory_ingest');
 }
 
 export function apply(ctx, config = {}) {
@@ -268,7 +269,7 @@ export function apply(ctx, config = {}) {
     if (typeof dispose === 'function') cleanups.push(dispose);
   }
 
-  if (typeof ctx.on === 'function') {
+  if (store.config.sessionMemory && typeof ctx.on === 'function') {
     const disposeTurnEnd = ctx.on('session/event', (session, event) => {
       if (event?.type !== 'turn/end') return;
       try {

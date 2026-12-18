@@ -6,6 +6,7 @@ A Host-only DSH plugin that adds a Trae-CLI-like memory system to DeepSeek Harne
 - Records per-session recaps under `rollout_summaries/` when a turn ends, and can ingest existing DSH session logs.
 - Uses the configured DSH LLM route to extract structured memory from sessions and merge memory across sessions.
 - Maintains a searchable `MEMORY.md` registry, merged `raw_memories.md`, consolidated knowledge, and append-only explicit notes under `notes/`.
+- Supports importing external memory snapshots under `imports/<name>/` (with a manifest and checksums) and searching them through `memory_search`.
 - Exposes `memory_search`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_ingest`, and `memory_consolidate` tools.
 
 ## Storage
@@ -18,7 +19,20 @@ Default root: `~/.dsh/memory/` (or `$DSH_HOME/memory/`). It contains:
 - `consolidated.json` — model-merged knowledge (profile, preferences, workspace notes, reusable knowledge, failures, session insights).
 - `rollout_summaries/` — one recap per session, deterministic or model-extracted.
 - `notes/` — explicit notes written only when the user asks to remember, forget, or correct something.
+- `imports/<name>/` — imported external memory snapshots, with `manifest.json` recording source, file counts, and checksums.
 - `state.json` — ingestion, consolidation, and model-call bookkeeping.
+
+## Importing external memory
+
+Import selected files from another memory directory without touching the source:
+
+```sh
+node scripts/import-snapshot.mjs --name traecli \
+  --source ~/.trae/cli/memories \
+  --include memory_summary.md,MEMORY.md,extensions/ad_hoc,skills
+```
+
+Imported snapshots are copied under `imports/traecli/`, listed in `memory_summary.md` and `MEMORY.md`, searched by `memory_search` (scope `imports` or `all`), and included as excerpts in model consolidation input.
 
 ## Model extraction and consolidation
 
@@ -38,6 +52,7 @@ Plugin row config in `cordis.patch.yml`:
       name: '@local/dsh-memory'
       config:
         maxSummaryChars: 12000
+        sessionMemory: true
         autoSummarize: true
         llmExtract: true
         llmConsolidate: true
@@ -48,6 +63,8 @@ Optional keys:
 - Routes: `extractProvider`, `extractModel`, `consolidationProvider`, `consolidationModel`. If omitted, the session route or DSH default model selection is used.
 - Budgets: `maxSummaryChars`, `maxSummaryNotes`, `maxSummarySessions`, `maxUserRequests`, `maxAssistantOutcomes`, `maxUserRequestChars`, `maxAssistantChars`, `maxLlmInputChars`, `maxLlmSummaries`, `maxLlmNotes`.
 - Model controls: `llmTimeoutMs`, `extractMaxTokens`, `consolidateMaxTokens`, `llmExtract`, `llmConsolidate`.
+- Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
+- Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Paths: `rootPath`, `sessionsRoot`.
 
 ## Notes and limits
