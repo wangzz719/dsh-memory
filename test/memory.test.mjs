@@ -68,9 +68,10 @@ test('init creates layout and renders a prompt with the summary', () => {
   assert.ok(fs.existsSync(path.join(root, 'rollout_summaries')));
   assert.ok(fs.existsSync(path.join(root, 'notes')));
   const prompt = store.renderPrompt('/tmp/example-workspace');
-  assert.match(prompt, /MEMORY_SUMMARY BEGINS/);
   assert.match(prompt, /Current workspace: \/tmp\/example-workspace/);
   assert.match(prompt, /memory_search/);
+  const context = store.renderMemoryContext();
+  assert.match(context, /MEMORY_SUMMARY BEGINS/);
 });
 
 test('session digest writes a summary and consolidates into registry and raw memories', () => {
@@ -94,8 +95,8 @@ test('session digest writes a summary and consolidates into registry and raw mem
   assert.match(registry, /src\/login\.tsx/);
   const raw = fs.readFileSync(path.join(root, 'raw_memories.md'), 'utf8');
   assert.match(raw, /## Session session-1/);
-  const prompt = store.renderPrompt('/tmp/ws');
-  assert.match(prompt, /Fix login layout/);
+  const context = store.renderMemoryContext();
+  assert.match(context, /Fix login layout/);
 });
 
 test('explicit notes are append-only, consolidated, and searchable', () => {
@@ -154,7 +155,7 @@ test('summary injection truncates the middle and keeps head and tail', () => {
     store.addNote({ text: `HEAD_MARKER note ${index} ` + 'x'.repeat(180), kind: 'preference', title: `note-${index}` });
   }
   store.addNote({ text: 'TAIL_MARKER final preference', kind: 'preference', title: 'tail' });
-  const prompt = store.renderPrompt('/tmp/ws');
+  const prompt = store.renderMemoryContext();
   assert.match(prompt, /HEAD_MARKER/);
   assert.match(prompt, /TAIL_MARKER/);
   assert.match(prompt, /chars truncated/);

@@ -2,12 +2,12 @@
 
 A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 
-- Injects a budgeted `memory_summary.md` into the system prompt with memory usage, citation, verification, and update rules.
+- Keeps a stable system-prompt instruction section and injects a budgeted `memory_summary.md` through a session-frozen runtime-context snapshot, avoiding repeated system-message growth.
 - Records per-session recaps under `rollout_summaries/` when a turn ends, and can ingest existing DSH session logs.
 - Uses the configured DSH LLM route to extract structured memory from sessions and merge memory across sessions.
 - Maintains a searchable `MEMORY.md` registry, merged `raw_memories.md`, consolidated knowledge, and append-only explicit notes under `notes/`.
 - Supports importing external memory snapshots under `imports/<name>/` (with a manifest and checksums) and searching them through `memory_search`.
-- Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall` and proactively injects compact cards on user messages.
+- Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall`; optional `proactiveRecall` injects compact cards on user messages.
 - Uses BM25-style line/context scoring with Chinese bigrams, an in-memory search cache, and per-section summary budgets.
 - Exposes `memory_search`, `memory_recall`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_forget`, `memory_ingest`, and `memory_consolidate` tools.
 
@@ -57,7 +57,13 @@ Configure one or more read-only knowledge directories with `knowledgeRoots`; the
 
 `memory_recall` accepts a free-text `query`, a `signals` object or `key=value; key2=value2` string (top-level extra keys are also treated as signals), `limit`, and `includeInactive`. Entries whose `status` / `state` / `状态` contains an inactive value (default: `retired`, `archived`, `deprecated`, `obsolete`, `失效`, `已归档`, `废弃`) are skipped unless `includeInactive` is true. Results are ranked by structured-field matches and text overlap, and include matched reasons, fields, file path, and a rendered card.
 
-On each user message the plugin computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`) and injects it into the system prompt for that session. Recalled entries are historical reference, not proof about the current task.
+The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), each user message computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`) and adds it to the session's runtime-context snapshot. Recalled entries are historical reference, not proof about the current task.
+
+### Context injection and token behavior
+
+- `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules). Its text is stable within a session, so DSH commits it once instead of appending a replacement system message every turn.
+- `memory:context` is a runtime-context section carrying the budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
+- `proactiveRecall: true` makes the runtime-context snapshot follow per-message recall blocks, which appends a new runtime-context snapshot whenever recall changes. Keep it off if token growth matters more than automatic recall; the `memory_recall` tool remains available either way.
 
 ## Corrections, forgetting, and privacy
 
@@ -94,7 +100,7 @@ Optional keys:
 - Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Paths: `rootPath`, `sessionsRoot`.
-- Structured recall: `knowledgeRoots`, `recallEnabled`, `maxRecallCards`, `recallMaxChars`, `inactiveStatuses`.
+- Structured recall: `knowledgeRoots`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `inactiveStatuses`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
 
 ## Notes and limits

@@ -115,6 +115,7 @@ export function resolveMemoryConfig(input = {}) {
     recallEnabled: raw.recallEnabled !== false,
     maxRecallCards: positiveInt(raw.maxRecallCards, 3, 1, 10, 'maxRecallCards'),
     recallMaxChars: positiveInt(raw.recallMaxChars, 2200, 400, 20000, 'recallMaxChars'),
+    proactiveRecall: raw.proactiveRecall === true,
     redactPatterns: stringList(raw.redactPatterns),
     excludeWorkspaces: pathList(raw.excludeWorkspaces),
     inactiveStatuses: stringList(raw.inactiveStatuses ?? ['retired', 'archived', 'deprecated', 'obsolete', '失效', '已归档', '废弃']),
@@ -1414,6 +1415,7 @@ export function createMemoryStore(inputConfig = {}) {
       maxSummaryChars: config.maxSummaryChars,
       knowledgeRoots: [...config.knowledgeRoots],
       recallEnabled: config.recallEnabled,
+      proactiveRecall: config.proactiveRecall,
       maxRecallCards: config.maxRecallCards,
       knowledge: {
         entries: knowledge.entries.length,
@@ -1715,11 +1717,8 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function renderPrompt(cwd, options = {}) {
-    const summary = readSummary() || 'No memory has been recorded yet.';
-    const injected = truncateMiddle(summary, config.maxSummaryChars);
     const workspace = cwd || process.cwd();
     const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : '<session-id>';
-    const recallBlock = typeof options.recallBlock === 'string' ? options.recallBlock.trim() : '';
     return [
       '## Memory',
       '',
@@ -1728,7 +1727,7 @@ export function createMemoryStore(inputConfig = {}) {
       '',
       `Memory root: ${root}`,
       'Memory layout (general -> specific):',
-      `- ${paths.summary} (already provided below; do NOT open again)`,
+      `- ${paths.summary} (also provided in the runtime-context snapshot; do NOT open again unless you need to verify updates)`,
       `- ${paths.registry} (searchable registry; primary file to query)`,
       `- ${paths.summaries}/ (per-session recaps and evidence)`,
       `- ${paths.notes}/ (append-only explicit user notes)`,
@@ -1737,10 +1736,10 @@ export function createMemoryStore(inputConfig = {}) {
       '',
       'Decision boundary:',
       '- Skip memory only for clearly self-contained requests (time/date, trivial translation, one-line shell command, simple formatting).',
-      '- Use memory by default when the request mentions a workspace/repo/module/path in MEMORY_SUMMARY, asks for prior context or consistency, or depends on earlier project choices.',
+      '- Use memory by default when the request mentions a workspace/repo/module/path in the memory summary, asks for prior context or consistency, or depends on earlier project choices.',
       '',
       'Quick memory pass:',
-      '1. Skim MEMORY_SUMMARY below and extract task-relevant keywords.',
+      '1. Skim the memory summary in the runtime-context snapshot and extract task-relevant keywords.',
       '2. Search MEMORY.md and imported memory snapshots with memory_search (or normal file tools) using those keywords.',
       '3. Only if MEMORY.md points to a relevant file, open 1-2 files under rollout_summaries/ or notes/ with memory_read.',
       '4. If there are no relevant hits, stop memory lookup and continue normally.',
@@ -1750,7 +1749,7 @@ export function createMemoryStore(inputConfig = {}) {
             '',
             'Structured knowledge recall:',
             `- Structured knowledge is indexed from: ${config.knowledgeRoots.join(', ')}`,
-            '- When the task may match indexed knowledge, call memory_recall with a free-text query and/or structured signals (key=value or a signals object) before broad exploration; proactive recall may also be injected below.',
+            '- When the task may match indexed knowledge, call memory_recall with a free-text query and/or structured signals (key=value or a signals object) before broad exploration.',
             '- Historical entries are prior reference, not proof about the current task. Verify against current evidence.',
           ]
         : []),
@@ -1782,19 +1781,26 @@ export function createMemoryStore(inputConfig = {}) {
       '',
       `Current workspace: ${workspace}`,
       '',
+      'When memory is likely relevant, start with the quick memory pass above before deep repo exploration.',
+    ].join('\n');
+  }
+
+  function renderMemoryContext(options = {}) {
+    const summary = readSummary() || 'No memory has been recorded yet.';
+    const injected = truncateMiddle(summary, config.maxSummaryChars);
+    const recallBlock = typeof options.recallBlock === 'string' ? options.recallBlock.trim() : '';
+    return [
+      '========= MEMORY_SUMMARY BEGINS =========',
+      injected.trimEnd(),
+      '========= MEMORY_SUMMARY ENDS =========',
       ...(recallBlock ? [
+        '',
         '## Recalled Knowledge',
         '',
         'Historical reference from configured knowledge roots; verify against current evidence before relying on it.',
         '',
         recallBlock,
-        '',
       ] : []),
-      '========= MEMORY_SUMMARY BEGINS =========',
-      injected.trimEnd(),
-      '========= MEMORY_SUMMARY ENDS =========',
-      '',
-      'When memory is likely relevant, start with the quick memory pass above before deep repo exploration.',
     ].join('\n');
   }
 
@@ -2077,6 +2083,7 @@ export function createMemoryStore(inputConfig = {}) {
     consolidate,
     status,
     renderPrompt,
+    renderMemoryContext,
     readSummary,
     readConsolidated,
     consolidationInput,

@@ -81,13 +81,19 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
   writeKnowledge(knowledge);
   const tools = new Map();
   const sections = [];
+  const contexts = [];
   const listeners = new Map();
   const ctx = {
     get: () => undefined,
     systemPrompt: {
       getSectionOrder: () => 2300,
+      getContextOrder: () => 220,
       section(section) {
         sections.push(section);
+        return () => {};
+      },
+      context(entry) {
+        contexts.push(entry);
         return () => {};
       },
     },
@@ -107,6 +113,7 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
     knowledgeRoots: [knowledge],
     sessionMemory: true,
     maxRecallCards: 2,
+    proactiveRecall: true,
   });
   try {
     const recalled = JSON.parse(await tools.get('memory_recall').execute({
@@ -127,10 +134,56 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
       },
     });
     const prompt = sections[0].text({ session: { id: 'session-recall', header: { cwd: '/tmp/ws' } } });
-    assert.match(prompt, /Recalled Knowledge/);
-    assert.match(prompt, /ENT-001-capacity|case-demo-drill/);
     assert.match(prompt, /session-recall/);
     assert.doesNotMatch(prompt, /019c6e27-e55b-73d1-87d8-4e01f1f75043/);
+    const contextText = contexts[0].text({ agent: { session } });
+    assert.match(contextText, /MEMORY_SUMMARY BEGINS/);
+    assert.match(contextText, /Recalled Knowledge/);
+    assert.match(contextText, /ENT-001-capacity|case-demo-drill/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('runtime memory context is frozen per session and proactive recall is opt-in', async () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  writeKnowledge(knowledge);
+  const contexts = [];
+  const listeners = new Map();
+  const ctx = {
+    get: () => undefined,
+    systemPrompt: {
+      getSectionOrder: () => 2300,
+      getContextOrder: () => 220,
+      section: () => () => {},
+      context(entry) {
+        contexts.push(entry);
+        return () => {};
+      },
+    },
+    tools: { register: () => () => {} },
+    on(eventName, listener) { listeners.set(eventName, listener); return () => {}; },
+  };
+  const cleanup = apply(ctx, {
+    rootPath: path.join(root, 'memory'),
+    knowledgeRoots: [knowledge],
+    sessionMemory: true,
+  });
+  try {
+    const session = { header: { id: 'stable-session', cwd: '/tmp/ws' }, snapshotEvents: () => [] };
+    listeners.get('session/event')(session, {
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'deploy drill capacity' }] },
+    });
+    const first = contexts[0].text({ agent: { session } });
+    assert.match(first, /MEMORY_SUMMARY BEGINS/);
+    assert.doesNotMatch(first, /Recalled Knowledge/);
+
+    const store = createMemoryStore({ rootPath: path.join(root, 'memory') });
+    store.addNote({ text: 'A new memory added after session start.', kind: 'fact', title: 'late' });
+    const second = contexts[0].text({ agent: { session } });
+    assert.equal(second, first);
   } finally {
     cleanup();
   }

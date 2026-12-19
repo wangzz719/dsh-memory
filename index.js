@@ -319,29 +319,61 @@ export function apply(ctx, config = {}) {
   const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
   const recallBySession = new Map();
+  const summaryContextBySession = new Map();
   const summarizedDigests = new WeakMap();
 
   const disposeSection = ctx.systemPrompt.section({
-    name: 'memory:context',
+    name: 'memory:instructions',
     order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'),
     interpolate: false,
     text: context => store.renderPrompt(context?.session?.header?.cwd, {
       sessionId: context?.session?.id,
-      recallBlock: recallBySession.get(context?.session?.id)?.block,
     }),
     retirement: 'The DSH memory instructions no longer apply.',
   });
   if (typeof disposeSection === 'function') cleanups.push(disposeSection);
+
+  if (typeof ctx.systemPrompt.context === 'function') {
+    const order = typeof ctx.systemPrompt.getContextOrder === 'function'
+      ? ctx.systemPrompt.getContextOrder('PLUGIN_CLIS') + 10
+      : 230;
+    const disposeContext = ctx.systemPrompt.context({
+      name: 'memory:context',
+      order,
+      required: false,
+      interpolate: false,
+      text: ({ agent }) => {
+        const session = agent?.session;
+        const sessionId = session?.header?.id;
+        if (!sessionId) return '';
+        let text = summaryContextBySession.get(sessionId);
+        if (text === undefined) {
+          text = store.renderMemoryContext({
+            recallBlock: store.config.proactiveRecall ? recallBySession.get(sessionId)?.block : undefined,
+          });
+          summaryContextBySession.set(sessionId, text);
+        } else if (store.config.proactiveRecall) {
+          const next = store.renderMemoryContext({ recallBlock: recallBySession.get(sessionId)?.block });
+          if (next !== text) {
+            text = next;
+            summaryContextBySession.set(sessionId, next);
+          }
+        }
+        return text;
+      },
+    });
+    if (typeof disposeContext === 'function') cleanups.push(disposeContext);
+  }
 
   for (const tool of createTools(store, ctx, enhancer)) {
     const dispose = ctx.tools.register(tool);
     if (typeof dispose === 'function') cleanups.push(dispose);
   }
 
-  if (typeof ctx.on === 'function' && (store.config.sessionMemory || (store.config.recallEnabled && store.config.knowledgeRoots.length > 0))) {
+  if (typeof ctx.on === 'function') {
     const disposeSessionEvent = ctx.on('session/event', (session, event) => {
       if (event?.type === 'user/message') {
-        if (!store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return;
+        if (!store.config.proactiveRecall || !store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return;
         const kind = event.data?.source?.kind;
         if (kind && kind !== 'user') return;
         const text = eventUserText(event);
@@ -376,7 +408,10 @@ export function apply(ctx, config = {}) {
           store.recordError(`disposed summary: ${error?.message || error}`);
         }
       }
-      if (session?.header?.id) recallBySession.delete(session.header.id);
+      if (session?.header?.id) {
+        recallBySession.delete(session.header.id);
+        summaryContextBySession.delete(session.header.id);
+      }
     });
     if (typeof disposeDisposed === 'function') cleanups.push(disposeDisposed);
   }
