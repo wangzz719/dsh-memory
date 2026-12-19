@@ -384,7 +384,11 @@ export function apply(ctx, config = {}) {
         const text = eventUserText(event);
         if (!text.trim()) return;
         try {
-          const { block } = store.buildRecallBlock({ query: text.slice(0, 4000), limit: store.config.maxRecallCards });
+          const { block } = store.buildRecallBlock({
+            query: text.slice(0, 4000),
+            limit: store.config.maxRecallCards,
+            minScore: store.config.proactiveRecallMinScore,
+          });
           const sessionId = session?.header?.id;
           if (sessionId && block) recallBySession.set(sessionId, { block, at: Date.now() });
           else if (sessionId) recallBySession.delete(sessionId);

@@ -170,6 +170,7 @@ export function resolveMemoryConfig(input = {}) {
     recallMaxChars: positiveInt(raw.recallMaxChars, 2200, 400, 20000, 'recallMaxChars'),
     proactiveRecall: raw.proactiveRecall === true,
     minScore: nonNegativeNumber(raw.minScore, 1, 'minScore'),
+    proactiveRecallMinScore: nonNegativeNumber(raw.proactiveRecallMinScore, 2, 'proactiveRecallMinScore'),
     knowledgeExclude: stringList(raw.knowledgeExclude ?? DEFAULT_KNOWLEDGE_EXCLUDE),
     cardExcludeFields: stringList(raw.cardExcludeFields ?? DEFAULT_CARD_EXCLUDE_FIELDS),
     cardFieldPriority: stringList(raw.cardFieldPriority ?? DEFAULT_CARD_FIELD_PRIORITY),
@@ -1550,6 +1551,7 @@ export function createMemoryStore(inputConfig = {}) {
       proactiveRecall: config.proactiveRecall,
       maxRecallCards: config.maxRecallCards,
       minScore: config.minScore,
+      proactiveRecallMinScore: config.proactiveRecallMinScore,
       knowledge: {
         entries: knowledge.entries.length,
         files: knowledge.files.length,

@@ -59,7 +59,7 @@ Configure one or more read-only knowledge directories with `knowledgeRoots`; the
 
 Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap.
 
-The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), each user message computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`) and adds it to the session's runtime-context snapshot. Recalled entries are historical reference, not proof about the current task.
+The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), each user message computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and adds it to the session's runtime-context snapshot. Recalled entries are historical reference, not proof about the current task.
 
 ### Context injection and token behavior
 
@@ -102,7 +102,7 @@ Optional keys:
 - Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Paths: `rootPath`, `sessionsRoot`.
-- Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `minScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
+- Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
 
 ## Notes and limits
