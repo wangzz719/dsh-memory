@@ -68,9 +68,11 @@ test('init creates layout and renders a prompt with the summary', () => {
   assert.ok(fs.existsSync(path.join(root, 'rollout_summaries')));
   assert.ok(fs.existsSync(path.join(root, 'notes')));
   const prompt = store.renderPrompt('/tmp/example-workspace');
-  assert.match(prompt, /Current workspace: \/tmp\/example-workspace/);
   assert.match(prompt, /memory_search/);
-  const context = store.renderMemoryContext();
+  assert.doesNotMatch(prompt, /\/tmp\/example-workspace/);
+  const context = store.renderMemoryContext({ cwd: '/tmp/example-workspace', sessionId: 'session-example' });
+  assert.match(context, /Current workspace: \/tmp\/example-workspace/);
+  assert.match(context, /Current session id: session-example/);
   assert.match(context, /MEMORY_SUMMARY BEGINS/);
 });
 
@@ -269,7 +271,7 @@ test('plugin apply registers tools and section and summarizes a live session on 
     assert.equal(sections.length, 1);
     assert.equal(sections[0].interpolate, false);
     const prompt = sections[0].text({ session: { header: { cwd: '/tmp/live-ws' } } });
-    assert.match(prompt, /Current workspace: \/tmp\/live-ws/);
+    assert.match(prompt, /## Memory/);
 
     const noteResult = JSON.parse(await tools.get('memory_note').execute(
       { text: 'Prefer plain text replies.', kind: 'preference', title: 'Reply style' },

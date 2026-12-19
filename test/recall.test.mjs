@@ -134,9 +134,11 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
       },
     });
     const prompt = sections[0].text({ session: { id: 'session-recall', header: { cwd: '/tmp/ws' } } });
-    assert.match(prompt, /session-recall/);
+    assert.doesNotMatch(prompt, /session-recall/);
     assert.doesNotMatch(prompt, /019c6e27-e55b-73d1-87d8-4e01f1f75043/);
     const contextText = contexts[0].text({ agent: { session } });
+    assert.match(contextText, /Current session id: session-recall/);
+    assert.match(contextText, /Current workspace: \/tmp\/ws/);
     assert.match(contextText, /MEMORY_SUMMARY BEGINS/);
     assert.match(contextText, /Recalled Knowledge/);
     assert.match(contextText, /ENT-001-capacity|case-demo-drill/);

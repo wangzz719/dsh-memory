@@ -326,9 +326,7 @@ export function apply(ctx, config = {}) {
     name: 'memory:instructions',
     order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'),
     interpolate: false,
-    text: context => store.renderPrompt(context?.session?.header?.cwd, {
-      sessionId: context?.session?.id,
-    }),
+    text: () => store.renderPrompt(),
     retirement: 'The DSH memory instructions no longer apply.',
   });
   if (typeof disposeSection === 'function') cleanups.push(disposeSection);
@@ -349,11 +347,17 @@ export function apply(ctx, config = {}) {
         let text = summaryContextBySession.get(sessionId);
         if (text === undefined) {
           text = store.renderMemoryContext({
+            cwd: session?.header?.cwd,
+            sessionId,
             recallBlock: store.config.proactiveRecall ? recallBySession.get(sessionId)?.block : undefined,
           });
           summaryContextBySession.set(sessionId, text);
         } else if (store.config.proactiveRecall) {
-          const next = store.renderMemoryContext({ recallBlock: recallBySession.get(sessionId)?.block });
+          const next = store.renderMemoryContext({
+            cwd: session?.header?.cwd,
+            sessionId,
+            recallBlock: recallBySession.get(sessionId)?.block,
+          });
           if (next !== text) {
             text = next;
             summaryContextBySession.set(sessionId, next);

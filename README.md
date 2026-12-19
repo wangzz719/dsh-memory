@@ -61,8 +61,8 @@ The stable system-prompt section tells the agent when to call `memory_recall`. I
 
 ### Context injection and token behavior
 
-- `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules). Its text is stable within a session, so DSH commits it once instead of appending a replacement system message every turn.
-- `memory:context` is a runtime-context section carrying the budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
+- `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules) with no workspace or session-specific fields, so it is identical across sessions and committed once per session instead of appending replacement system messages every turn.
+- `memory:context` is a runtime-context section carrying the current workspace, current session id, and budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
 - `proactiveRecall: true` makes the runtime-context snapshot follow per-message recall blocks, which appends a new runtime-context snapshot whenever recall changes. Keep it off if token growth matters more than automatic recall; the `memory_recall` tool remains available either way.
 
 ## Corrections, forgetting, and privacy

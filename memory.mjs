@@ -1716,9 +1716,7 @@ export function createMemoryStore(inputConfig = {}) {
     };
   }
 
-  function renderPrompt(cwd, options = {}) {
-    const workspace = cwd || process.cwd();
-    const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : '<session-id>';
+  function renderPrompt() {
     return [
       '## Memory',
       '',
@@ -1759,7 +1757,7 @@ export function createMemoryStore(inputConfig = {}) {
       '- Verify facts that are likely to drift and cheap to check; if you rely on unverified memory, say so briefly and note that it may be stale.',
       '',
       'Memory citation requirements:',
-      '- If any relevant memory files were used, append exactly one citation block as the VERY LAST content of the final reply:',
+      '- If any relevant memory files were used, append exactly one citation block as the VERY LAST content of the final reply, using the current session id from the runtime-context snapshot:',
       '```',
       '<dsh-mem-citation>',
       '<entries>',
@@ -1767,7 +1765,7 @@ export function createMemoryStore(inputConfig = {}) {
       'rollout_summaries/example.md:8-10|note=[short reason]',
       '</entries>',
       '<session_ids>',
-      sessionId,
+      '<current-session-id>',
       '</session_ids>',
       '</dsh-mem-citation>',
       '```',
@@ -1779,8 +1777,6 @@ export function createMemoryStore(inputConfig = {}) {
       '- Use memory_forget to archive an existing note by path when the user explicitly asks to forget it.',
       '- Use memory_consolidate to run model-based memory merging; to rebuild from existing sessions, use memory_ingest; to inspect counts and paths, use memory_status.',
       '',
-      `Current workspace: ${workspace}`,
-      '',
       'When memory is likely relevant, start with the quick memory pass above before deep repo exploration.',
     ].join('\n');
   }
@@ -1789,7 +1785,11 @@ export function createMemoryStore(inputConfig = {}) {
     const summary = readSummary() || 'No memory has been recorded yet.';
     const injected = truncateMiddle(summary, config.maxSummaryChars);
     const recallBlock = typeof options.recallBlock === 'string' ? options.recallBlock.trim() : '';
+    const workspace = typeof options.cwd === 'string' && options.cwd.trim() ? options.cwd.trim() : '';
+    const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : '';
     return [
+      ...(workspace ? [`Current workspace: ${workspace}`, ''] : []),
+      ...(sessionId ? [`Current session id: ${sessionId}`, ''] : []),
       '========= MEMORY_SUMMARY BEGINS =========',
       injected.trimEnd(),
       '========= MEMORY_SUMMARY ENDS =========',
