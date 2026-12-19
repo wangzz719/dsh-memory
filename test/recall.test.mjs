@@ -126,13 +126,36 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
       header: { id: 'session-recall', cwd: '/tmp/ws' },
       snapshotEvents: () => [],
     };
-    listeners.get('session/event')(session, {
-      type: 'user/message',
-      data: {
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'We just ran a deploy drill and capacity looks wrong.' }],
-      },
-    });
+    const userMessage = {
+      id: 'user-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'We just ran a deploy drill and capacity looks wrong.' }],
+    };
+    const preStep = listeners.get('agent/pre-step');
+    assert.ok(preStep, 'expected an agent/pre-step listener');
+    const decision = await preStep({
+      agent: { session },
+      messages: [userMessage],
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter', messages: [userMessage] }));
+    assert.equal(decision.kind, 'enter');
+    const recallMessage = decision.messages.find(message => message.source?.kind === 'memory-recall');
+    assert.ok(recallMessage, 'expected a memory-recall message');
+    assert.match(JSON.stringify(recallMessage), /Recalled Knowledge/);
+    assert.match(JSON.stringify(recallMessage), /ENT-001-capacity|case-demo-drill/);
+
+    const repeat = await preStep({
+      agent: { session },
+      messages: [userMessage],
+      turn: 2,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter', messages: [userMessage] }));
+    assert.equal(repeat.messages.length, 1, 'identical recall block should not be appended twice');
+
     const prompt = sections[0].text({ session: { id: 'session-recall', header: { cwd: '/tmp/ws' } } });
     assert.doesNotMatch(prompt, /session-recall/);
     assert.doesNotMatch(prompt, /019c6e27-e55b-73d1-87d8-4e01f1f75043/);
@@ -140,8 +163,7 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
     assert.match(contextText, /Current session id: session-recall/);
     assert.match(contextText, /Current workspace: \/tmp\/ws/);
     assert.match(contextText, /MEMORY_SUMMARY BEGINS/);
-    assert.match(contextText, /Recalled Knowledge/);
-    assert.match(contextText, /ENT-001-capacity|case-demo-drill/);
+    assert.doesNotMatch(contextText, /Recalled Knowledge/);
   } finally {
     cleanup();
   }

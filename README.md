@@ -59,13 +59,13 @@ Configure one or more read-only knowledge directories with `knowledgeRoots`; the
 
 Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap.
 
-The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), each user message computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and adds it to the session's runtime-context snapshot. Recalled entries are historical reference, not proof about the current task.
+The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), step 1 of each turn computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and appends it as a separate recall-only user message via `agent/pre-step`; it does not change the runtime-context snapshot or resend the memory summary. Identical consecutive recall blocks for the same session are skipped. Recalled entries are historical reference, not proof about the current task.
 
 ### Context injection and token behavior
 
 - `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules) with no workspace or session-specific fields, so it is identical across sessions and committed once per session instead of appending replacement system messages every turn.
 - `memory:context` is a runtime-context section carrying the current workspace, current session id, and budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
-- `proactiveRecall: true` makes the runtime-context snapshot follow per-message recall blocks, which appends a new runtime-context snapshot whenever recall changes. Keep it off if token growth matters more than automatic recall; the `memory_recall` tool remains available either way.
+- `proactiveRecall: true` appends only the recall block (typically ~500-600 tokens) as a separate `memory-recall` message when it changes; the frozen memory-summary snapshot is not re-sent. This keeps per-turn overhead bounded, while still preserving prior conversation prefix cache.
 
 ## Corrections, forgetting, and privacy
 

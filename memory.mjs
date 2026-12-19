@@ -1920,7 +1920,6 @@ export function createMemoryStore(inputConfig = {}) {
   function renderMemoryContext(options = {}) {
     const summary = readSummary() || 'No memory has been recorded yet.';
     const injected = truncateMiddle(summary, config.maxSummaryChars);
-    const recallBlock = typeof options.recallBlock === 'string' ? options.recallBlock.trim() : '';
     const workspace = typeof options.cwd === 'string' && options.cwd.trim() ? options.cwd.trim() : '';
     const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : '';
     return [
@@ -1929,14 +1928,6 @@ export function createMemoryStore(inputConfig = {}) {
       '========= MEMORY_SUMMARY BEGINS =========',
       injected.trimEnd(),
       '========= MEMORY_SUMMARY ENDS =========',
-      ...(recallBlock ? [
-        '',
-        '## Recalled Knowledge',
-        '',
-        'Historical reference from configured knowledge roots; verify against current evidence before relying on it.',
-        '',
-        recallBlock,
-      ] : []),
     ].join('\n');
   }
 

@@ -5,7 +5,10 @@
 
 import { createMemoryStore, digestEvents } from './memory.mjs';
 import { createMemoryEnhancer } from './llm.mjs';
+import { hostModule } from './host-runtime.js';
 import path from 'node:path';
+
+const { createUserMessage } = await hostModule('@deepseek-ai/dsh-llm');
 
 export const name = 'dsh-memory';
 export const inject = ['tools', 'systemPrompt'];
@@ -41,14 +44,24 @@ function agentSession(ctx, exec) {
   return null;
 }
 
-function eventUserText(event) {
-  const content = event?.data?.content;
+function contentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content
     .filter(block => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
     .map(block => block.text)
     .join('\n');
+}
+
+function lastUserMessageText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.source?.kind !== 'user') continue;
+    const text = contentText(message.content);
+    if (text.trim()) return text;
+  }
+  return '';
 }
 
 function summarizeLiveSession(store, enhancer, session, seen) {
@@ -319,7 +332,7 @@ export function apply(ctx, config = {}) {
   store.init();
   const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
-  const recallBySession = new Map();
+  const lastInjectedRecall = new Map();
   const summaryContextBySession = new Map();
   const summarizedDigests = new WeakMap();
 
@@ -350,19 +363,8 @@ export function apply(ctx, config = {}) {
           text = store.renderMemoryContext({
             cwd: session?.header?.cwd,
             sessionId,
-            recallBlock: store.config.proactiveRecall ? recallBySession.get(sessionId)?.block : undefined,
           });
           summaryContextBySession.set(sessionId, text);
-        } else if (store.config.proactiveRecall) {
-          const next = store.renderMemoryContext({
-            cwd: session?.header?.cwd,
-            sessionId,
-            recallBlock: recallBySession.get(sessionId)?.block,
-          });
-          if (next !== text) {
-            text = next;
-            summaryContextBySession.set(sessionId, next);
-          }
         }
         return text;
       },
@@ -377,26 +379,6 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const disposeSessionEvent = ctx.on('session/event', (session, event) => {
-      if (event?.type === 'user/message') {
-        if (!store.config.proactiveRecall || !store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return;
-        const kind = event.data?.source?.kind;
-        if (kind && kind !== 'user') return;
-        const text = eventUserText(event);
-        if (!text.trim()) return;
-        try {
-          const { block } = store.buildRecallBlock({
-            query: text.slice(0, 4000),
-            limit: store.config.maxRecallCards,
-            minScore: store.config.proactiveRecallMinScore,
-          });
-          const sessionId = session?.header?.id;
-          if (sessionId && block) recallBySession.set(sessionId, { block, at: Date.now() });
-          else if (sessionId) recallBySession.delete(sessionId);
-        } catch (error) {
-          store.recordError(`recall: ${error?.message || error}`);
-        }
-        return;
-      }
       if (event?.type !== 'turn/end') return;
       if (store.config.sessionMemory) {
         try {
@@ -405,9 +387,48 @@ export function apply(ctx, config = {}) {
           store.recordError(`live summary: ${error?.message || error}`);
         }
       }
-      if (session?.header?.id) recallBySession.delete(session.header.id);
+      if (session?.header?.id) lastInjectedRecall.delete(session.header.id);
     });
     if (typeof disposeSessionEvent === 'function') cleanups.push(disposeSessionEvent);
+
+    if (typeof ctx.on === 'function') {
+      const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next();
+        if (decision.kind === 'reject') return decision;
+        if (!store.config.proactiveRecall || !store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return decision;
+        if (payload?.step !== 1) return decision;
+        const session = payload?.agent?.session;
+        const sessionId = session?.header?.id;
+        if (!sessionId) return decision;
+        const text = lastUserMessageText(payload.messages);
+        if (!text.trim()) return decision;
+        try {
+          const { block } = store.buildRecallBlock({
+            query: text.slice(0, 4000),
+            limit: store.config.maxRecallCards,
+            minScore: store.config.proactiveRecallMinScore,
+          });
+          if (!block) {
+            lastInjectedRecall.delete(sessionId);
+            return decision;
+          }
+          if (lastInjectedRecall.get(sessionId) === block) return decision;
+          lastInjectedRecall.set(sessionId, block);
+          const message = createUserMessage({
+            source: { kind: 'memory-recall', form: 'recall' },
+            content: [{
+              type: 'text',
+              text: `## Recalled Knowledge\n\nHistorical reference from configured knowledge roots; verify against current evidence before relying on it.\n\n${block}`,
+            }],
+          });
+          return { ...decision, messages: [...decision.messages, message] };
+        } catch (error) {
+          store.recordError(`recall: ${error?.message || error}`);
+          return decision;
+        }
+      });
+      if (typeof disposePreStep === 'function') cleanups.push(disposePreStep);
+    }
 
     const disposeDisposed = ctx.on('session/disposed', (session) => {
       if (store.config.sessionMemory) {
@@ -418,7 +439,7 @@ export function apply(ctx, config = {}) {
         }
       }
       if (session?.header?.id) {
-        recallBySession.delete(session.header.id);
+        lastInjectedRecall.delete(session.header.id);
         summaryContextBySession.delete(session.header.id);
       }
     });

@@ -19,6 +19,7 @@
     "index.js",
     "memory.mjs",
     "llm.mjs",
+    "host-runtime.js",
     "cordis.patch.yml",
     "locale",
     "icon.svg",
