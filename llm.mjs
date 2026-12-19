@@ -42,6 +42,7 @@ Return ONLY valid JSON (no markdown fences) with this exact shape:
 }
 Rules:
 - Preserve existing facts that remain valid; merge duplicates; update contradictions using newer evidence.
+- Notes with kind=correction or kind=forget override earlier facts they contradict or revoke; remove the superseded/forgotten facts from the consolidated output instead of keeping both.
 - Prefer durable knowledge over transient details; keep each bullet concise and self-contained.
 - Do not invent facts; if evidence is absent, omit the bullet.
 - Never include secrets, tokens, passwords, or full URLs with credentials.
@@ -56,10 +57,10 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function normalizeStringList(value, maxItems = 10, maxChars = 800) {
+function normalizeStringList(value, maxItems = 10, maxChars = 800, patterns = []) {
   if (!Array.isArray(value)) return [];
   return value
-    .map(item => sanitizeText(typeof item === 'string' ? item : JSON.stringify(item), maxChars))
+    .map(item => sanitizeText(typeof item === 'string' ? item : JSON.stringify(item), maxChars, patterns))
     .filter(Boolean)
     .slice(0, maxItems);
 }
@@ -78,7 +79,7 @@ function parseJsonResponse(text) {
   }
 }
 
-function normalizeExtract(value, digest) {
+function normalizeExtract(value, digest, patterns = []) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('extraction response must be a JSON object');
   }
@@ -87,18 +88,19 @@ function normalizeExtract(value, digest) {
   const task = sanitizeText(
     typeof value.task === 'string' && value.task.trim() ? value.task : digest.title,
     500,
+    patterns,
   );
-  const userRequests = normalizeStringList(value.user_requests ?? value.userRequests, 20, 600);
-  const assistantOutcomes = normalizeStringList(value.assistant_outcomes ?? value.assistantOutcomes, 20, 800);
+  const userRequests = normalizeStringList(value.user_requests ?? value.userRequests, 20, 600, patterns);
+  const assistantOutcomes = normalizeStringList(value.assistant_outcomes ?? value.assistantOutcomes, 20, 800, patterns);
   return {
     task,
     outcome,
     user_requests: userRequests.length ? userRequests : digest.userRequests,
     assistant_outcomes: assistantOutcomes.length ? assistantOutcomes : digest.assistantOutcomes,
-    preferences: normalizeStringList(value.preferences, 10, 500),
-    reusable_knowledge: normalizeStringList(value.reusable_knowledge ?? value.reusableKnowledge, 10, 800),
-    failures: normalizeStringList(value.failures, 10, 800),
-    references: normalizeStringList(value.references, 10, 500),
+    preferences: normalizeStringList(value.preferences, 10, 500, patterns),
+    reusable_knowledge: normalizeStringList(value.reusable_knowledge ?? value.reusableKnowledge, 10, 800, patterns),
+    failures: normalizeStringList(value.failures, 10, 800, patterns),
+    references: normalizeStringList(value.references, 10, 500, patterns),
   };
 }
 
@@ -155,7 +157,7 @@ function buildConsolidatePrompt(input, config) {
   if (noteSlice.length === 0) lines.push('(none)');
   else {
     for (const note of noteSlice) {
-      lines.push(`- [${note.date}] [${note.kind}] cwd=${note.cwd || 'unknown'} file=${note.file}: ${sanitizeText(note.content, 700)}`);
+      lines.push(`- [${note.date}] [${note.kind}] cwd=${note.cwd || 'unknown'} file=${note.file}: ${sanitizeText(note.content, 700, config.redactPatterns)}`);
     }
   }
   lines.push('', 'Recent session extracts (newest first):');
@@ -164,19 +166,19 @@ function buildConsolidatePrompt(input, config) {
   else {
     for (const summary of summarySlice) {
       lines.push(`### ${summary.sessionId} | ${summary.title} | cwd=${summary.cwd || 'unknown'} | ${summary.date}`);
-      if (summary.task) lines.push(`Task: ${sanitizeText(summary.task, 300)}`);
+      if (summary.task) lines.push(`Task: ${sanitizeText(summary.task, 300, config.redactPatterns)}`);
       if (summary.outcome) lines.push(`Outcome: ${summary.outcome}`);
       if (summary.userRequests.length) {
-        lines.push(`Requests: ${summary.userRequests.slice(0, 3).map(item => sanitizeText(item, 220)).join(' | ')}`);
+        lines.push(`Requests: ${summary.userRequests.slice(0, 3).map(item => sanitizeText(item, 220, config.redactPatterns)).join(' | ')}`);
       }
       if (summary.preferenceSignals.length) {
-        lines.push(`Preferences: ${summary.preferenceSignals.map(item => sanitizeText(item, 260)).join(' | ')}`);
+        lines.push(`Preferences: ${summary.preferenceSignals.map(item => sanitizeText(item, 260, config.redactPatterns)).join(' | ')}`);
       }
       if (summary.reusableKnowledge.length) {
-        lines.push(`Reusable: ${summary.reusableKnowledge.map(item => sanitizeText(item, 320)).join(' | ')}`);
+        lines.push(`Reusable: ${summary.reusableKnowledge.map(item => sanitizeText(item, 320, config.redactPatterns)).join(' | ')}`);
       }
       if (summary.failures.length) {
-        lines.push(`Failures: ${summary.failures.map(item => sanitizeText(item, 320)).join(' | ')}`);
+        lines.push(`Failures: ${summary.failures.map(item => sanitizeText(item, 320, config.redactPatterns)).join(' | ')}`);
       }
       lines.push('');
     }
@@ -280,7 +282,7 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
         maxTokens: config.extractMaxTokens,
         timeoutMs: config.llmTimeoutMs,
       });
-      const parsed = normalizeExtract(parseJsonResponse(raw), digest);
+      const parsed = normalizeExtract(parseJsonResponse(raw), digest, config.redactPatterns);
       store.writeSessionSummary(digest, { llm: parsed, llmModel: model });
       store.consolidate();
       store.recordLlm('extract', { at: new Date().toISOString(), ok: true, model });
@@ -314,7 +316,7 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
         timeoutMs: config.llmTimeoutMs,
       });
       const parsed = parseJsonResponse(raw);
-      const normalized = normalizeConsolidated(parsed);
+      const normalized = normalizeConsolidated(parsed, config.redactPatterns);
       if (!normalized || (!normalized.profile
         && normalized.preferences.length === 0
         && normalized.workspaceNotes.length === 0

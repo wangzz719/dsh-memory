@@ -9,3 +9,5 @@
         llmConsolidate: true
         maxLlmInputChars: 80000
         maxImportChars: 25000
+        maxRecallCards: 3
+        recallMaxChars: 2200

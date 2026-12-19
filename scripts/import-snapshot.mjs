@@ -4,8 +4,8 @@
  * imports/ snapshot area. Excludes .git and .DS_Store automatically.
  *
  * Usage:
- *   node scripts/import-snapshot.mjs --name traecli \
- *     --source ~/.trae/cli/memories \
+ *   node scripts/import-snapshot.mjs --name external \
+ *     --source /path/to/external-memory \
  *     --include memory_summary.md,MEMORY.md,extensions/ad_hoc,skills
  */
 import { createMemoryStore } from '../memory.mjs';

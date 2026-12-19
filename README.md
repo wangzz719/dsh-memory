@@ -1,13 +1,15 @@
 # DSH persistent memory
 
-A Host-only DSH plugin that adds a Trae-CLI-like memory system to DeepSeek Harness:
+A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 
 - Injects a budgeted `memory_summary.md` into the system prompt with memory usage, citation, verification, and update rules.
 - Records per-session recaps under `rollout_summaries/` when a turn ends, and can ingest existing DSH session logs.
 - Uses the configured DSH LLM route to extract structured memory from sessions and merge memory across sessions.
 - Maintains a searchable `MEMORY.md` registry, merged `raw_memories.md`, consolidated knowledge, and append-only explicit notes under `notes/`.
 - Supports importing external memory snapshots under `imports/<name>/` (with a manifest and checksums) and searching them through `memory_search`.
-- Exposes `memory_search`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_ingest`, and `memory_consolidate` tools.
+- Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall` and proactively injects compact cards on user messages.
+- Uses BM25-style line/context scoring with Chinese bigrams, an in-memory search cache, and per-section summary budgets.
+- Exposes `memory_search`, `memory_recall`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_forget`, `memory_ingest`, and `memory_consolidate` tools.
 
 ## Storage
 
@@ -19,6 +21,7 @@ Default root: `~/.dsh/memory/` (or `$DSH_HOME/memory/`). It contains:
 - `consolidated.json` — model-merged knowledge (profile, preferences, workspace notes, reusable knowledge, failures, session insights).
 - `rollout_summaries/` — one recap per session, deterministic or model-extracted.
 - `notes/` — explicit notes written only when the user asks to remember, forget, or correct something.
+- `notes/archive/` — notes archived by `memory_forget`; preserved for audit and excluded from summary/search.
 - `imports/<name>/` — imported external memory snapshots, with `manifest.json` recording source, file counts, and checksums.
 - `state.json` — ingestion, consolidation, and model-call bookkeeping.
 
@@ -27,12 +30,12 @@ Default root: `~/.dsh/memory/` (or `$DSH_HOME/memory/`). It contains:
 Import selected files from another memory directory without touching the source:
 
 ```sh
-node scripts/import-snapshot.mjs --name traecli \
-  --source ~/.trae/cli/memories \
+node scripts/import-snapshot.mjs --name external \
+  --source /path/to/external-memory \
   --include memory_summary.md,MEMORY.md,extensions/ad_hoc,skills
 ```
 
-Imported snapshots are copied under `imports/traecli/`, listed in `memory_summary.md` and `MEMORY.md`, searched by `memory_search` (scope `imports` or `all`), and included as excerpts in model consolidation input.
+Imported snapshots are copied under `imports/external/`, listed in `memory_summary.md` and `MEMORY.md`, searched by `memory_search` (scope `imports` or `all`), and included as excerpts in model consolidation input.
 
 ## Model extraction and consolidation
 
@@ -41,6 +44,27 @@ Stage 1 extraction turns one session digest into structured JSON (task, outcome,
 Stage 2 consolidation merges previous `consolidated.json`, explicit notes, and recent session extracts into updated knowledge, which is rendered into `memory_summary.md` and `MEMORY.md`.
 
 Both stages fall back to deterministic summaries/consolidation when the model is unavailable, times out, or returns invalid JSON. Model calls are scheduled in the background after live turns and notes; `memory_ingest` and `memory_consolidate` run them synchronously when invoked.
+
+For cost control, point `extractProvider`/`extractModel` and `consolidationProvider`/`consolidationModel` at a cheaper model and lower `extractMaxTokens` / `consolidateMaxTokens`; live summary writes are de-duplicated per session event signature so `turn/end` and `session/disposed` do not extract the same state twice.
+
+## Structured knowledge recall
+
+Configure one or more read-only knowledge directories with `knowledgeRoots`; the format is domain-agnostic. Any Markdown file can be indexed:
+
+- **Single-entry document**: frontmatter fields plus body; entry id comes from `id`, `case_id`, or `slug` (falling back to the filename), and title from the first `#` heading or `title`.
+- **Multi-entry document**: a Markdown file without an id frontmatter and with `##` headings is split into one entry per heading.
+- **Structured fields**: frontmatter keys and field lines such as `- **field**：value`, `- field: value`, or `**field**: value` become searchable fields. Inside `signals` / `fields` / `metadata` fields, `key=value; key2=value2` pairs are also parsed into fields.
+
+`memory_recall` accepts a free-text `query`, a `signals` object or `key=value; key2=value2` string (top-level extra keys are also treated as signals), `limit`, and `includeInactive`. Entries whose `status` / `state` / `状态` contains an inactive value (default: `retired`, `archived`, `deprecated`, `obsolete`, `失效`, `已归档`, `废弃`) are skipped unless `includeInactive` is true. Results are ranked by structured-field matches and text overlap, and include matched reasons, fields, file path, and a rendered card.
+
+On each user message the plugin computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`) and injects it into the system prompt for that session. Recalled entries are historical reference, not proof about the current task.
+
+## Corrections, forgetting, and privacy
+
+- `memory_note` accepts `kind=correction` and `kind=forget`; consolidation treats them as overriding earlier facts.
+- `memory_forget` archives an explicit note to `notes/archive/` and rebuilds summary/registry/search so it no longer appears.
+- Secrets are redacted by default (JWT, Bearer/Authorization, cookies, token/signature query params, common API key/password patterns). Add custom regex strings with `redactPatterns`.
+- `excludeWorkspaces` skips live summarization and ingestion for matching workspace paths.
 
 ## Configuration
 
@@ -56,6 +80,10 @@ Plugin row config in `cordis.patch.yml`:
         autoSummarize: true
         llmExtract: true
         llmConsolidate: true
+        knowledgeRoots:
+          - /path/to/knowledge
+        maxRecallCards: 3
+        recallMaxChars: 2200
 ```
 
 Optional keys:
@@ -66,10 +94,13 @@ Optional keys:
 - Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Paths: `rootPath`, `sessionsRoot`.
+- Structured recall: `knowledgeRoots`, `recallEnabled`, `maxRecallCards`, `recallMaxChars`, `inactiveStatuses`.
+- Privacy: `redactPatterns`, `excludeWorkspaces`.
 
 ## Notes and limits
 
 - Deterministic digests never call an LLM; model extraction is additive and can be disabled with `llmExtract: false`.
 - The plugin never stores tool outputs; it stores user/assistant text with basic secret redaction plus tool names and file paths.
+- Structured recall reads `knowledgeRoots` read-only and never writes to them; `knowledgeRoots` are not copied into `~/.dsh/memory`.
 - Generated files (`memory_summary.md`, `MEMORY.md`, `raw_memories.md`) should not be edited directly. Add notes with `memory_note` or edit `notes/`, then run `memory_consolidate`.
 - `memory_ingest` reads DSH `session.v4.jsonl.zstd` logs and requires Node.js with zstd support.
