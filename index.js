@@ -5,7 +5,10 @@
 
 import { createMemoryStore, digestEvents } from './memory.mjs';
 import { createMemoryEnhancer } from './llm.mjs';
+import { hostModule } from './host-runtime.js';
 import path from 'node:path';
+
+const { createUserMessage } = await hostModule('@deepseek-ai/dsh-llm');
 
 export const name = 'dsh-memory';
 export const inject = ['tools', 'systemPrompt'];
@@ -41,14 +44,24 @@ function agentSession(ctx, exec) {
   return null;
 }
 
-function eventUserText(event) {
-  const content = event?.data?.content;
+function contentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content
     .filter(block => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
     .map(block => block.text)
     .join('\n');
+}
+
+function lastUserMessageText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.source?.kind !== 'user') continue;
+    const text = contentText(message.content);
+    if (text.trim()) return text;
+  }
+  return '';
 }
 
 function summarizeLiveSession(store, enhancer, session, seen) {
@@ -114,6 +127,7 @@ function createTools(store, ctx, enhancer) {
           },
           filter: { type: 'object', additionalProperties: true, description: 'Optional structured filter object (alias for signals).' },
           limit: { type: 'integer', description: 'Maximum entries to return (default maxRecallCards, max 20).' },
+          minScore: { type: 'number', description: 'Minimum match score; defaults to the plugin minScore (1.0). Use 0 to disable filtering.' },
           includeInactive: { type: 'boolean', description: 'Include entries with inactive statuses (default false).' },
         },
       },
@@ -318,44 +332,53 @@ export function apply(ctx, config = {}) {
   store.init();
   const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
-  const recallBySession = new Map();
+  const lastInjectedRecall = new Map();
+  const summaryContextBySession = new Map();
   const summarizedDigests = new WeakMap();
 
   const disposeSection = ctx.systemPrompt.section({
-    name: 'memory:context',
+    name: 'memory:instructions',
     order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'),
     interpolate: false,
-    text: context => store.renderPrompt(context?.session?.header?.cwd, {
-      sessionId: context?.session?.id,
-      recallBlock: recallBySession.get(context?.session?.id)?.block,
-    }),
+    text: () => store.renderPrompt(),
     retirement: 'The DSH memory instructions no longer apply.',
   });
   if (typeof disposeSection === 'function') cleanups.push(disposeSection);
+
+  if (typeof ctx.systemPrompt.context === 'function') {
+    const order = typeof ctx.systemPrompt.getContextOrder === 'function'
+      ? ctx.systemPrompt.getContextOrder('PLUGIN_CLIS') + 10
+      : 230;
+    const disposeContext = ctx.systemPrompt.context({
+      name: 'memory:context',
+      order,
+      required: false,
+      interpolate: false,
+      text: ({ agent }) => {
+        const session = agent?.session;
+        const sessionId = session?.header?.id;
+        if (!sessionId) return '';
+        let text = summaryContextBySession.get(sessionId);
+        if (text === undefined) {
+          text = store.renderMemoryContext({
+            cwd: session?.header?.cwd,
+            sessionId,
+          });
+          summaryContextBySession.set(sessionId, text);
+        }
+        return text;
+      },
+    });
+    if (typeof disposeContext === 'function') cleanups.push(disposeContext);
+  }
 
   for (const tool of createTools(store, ctx, enhancer)) {
     const dispose = ctx.tools.register(tool);
     if (typeof dispose === 'function') cleanups.push(dispose);
   }
 
-  if (typeof ctx.on === 'function' && (store.config.sessionMemory || (store.config.recallEnabled && store.config.knowledgeRoots.length > 0))) {
+  if (typeof ctx.on === 'function') {
     const disposeSessionEvent = ctx.on('session/event', (session, event) => {
-      if (event?.type === 'user/message') {
-        if (!store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return;
-        const kind = event.data?.source?.kind;
-        if (kind && kind !== 'user') return;
-        const text = eventUserText(event);
-        if (!text.trim()) return;
-        try {
-          const { block } = store.buildRecallBlock({ query: text.slice(0, 4000), limit: store.config.maxRecallCards });
-          const sessionId = session?.header?.id;
-          if (sessionId && block) recallBySession.set(sessionId, { block, at: Date.now() });
-          else if (sessionId) recallBySession.delete(sessionId);
-        } catch (error) {
-          store.recordError(`recall: ${error?.message || error}`);
-        }
-        return;
-      }
       if (event?.type !== 'turn/end') return;
       if (store.config.sessionMemory) {
         try {
@@ -364,9 +387,48 @@ export function apply(ctx, config = {}) {
           store.recordError(`live summary: ${error?.message || error}`);
         }
       }
-      if (session?.header?.id) recallBySession.delete(session.header.id);
+      if (session?.header?.id) lastInjectedRecall.delete(session.header.id);
     });
     if (typeof disposeSessionEvent === 'function') cleanups.push(disposeSessionEvent);
+
+    if (typeof ctx.on === 'function') {
+      const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next();
+        if (decision.kind === 'reject') return decision;
+        if (!store.config.proactiveRecall || !store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return decision;
+        if (payload?.step !== 1) return decision;
+        const session = payload?.agent?.session;
+        const sessionId = session?.header?.id;
+        if (!sessionId) return decision;
+        const text = lastUserMessageText(payload.messages);
+        if (!text.trim()) return decision;
+        try {
+          const { block } = store.buildRecallBlock({
+            query: text.slice(0, 4000),
+            limit: store.config.maxRecallCards,
+            minScore: store.config.proactiveRecallMinScore,
+          });
+          if (!block) {
+            lastInjectedRecall.delete(sessionId);
+            return decision;
+          }
+          if (lastInjectedRecall.get(sessionId) === block) return decision;
+          lastInjectedRecall.set(sessionId, block);
+          const message = createUserMessage({
+            source: { kind: 'memory-recall', form: 'recall' },
+            content: [{
+              type: 'text',
+              text: `## Recalled Knowledge\n\nHistorical reference from configured knowledge roots; verify against current evidence before relying on it.\n\n${block}`,
+            }],
+          });
+          return { ...decision, messages: [...decision.messages, message] };
+        } catch (error) {
+          store.recordError(`recall: ${error?.message || error}`);
+          return decision;
+        }
+      });
+      if (typeof disposePreStep === 'function') cleanups.push(disposePreStep);
+    }
 
     const disposeDisposed = ctx.on('session/disposed', (session) => {
       if (store.config.sessionMemory) {
@@ -376,7 +438,10 @@ export function apply(ctx, config = {}) {
           store.recordError(`disposed summary: ${error?.message || error}`);
         }
       }
-      if (session?.header?.id) recallBySession.delete(session.header.id);
+      if (session?.header?.id) {
+        lastInjectedRecall.delete(session.header.id);
+        summaryContextBySession.delete(session.header.id);
+      }
     });
     if (typeof disposeDisposed === 'function') cleanups.push(disposeDisposed);
   }

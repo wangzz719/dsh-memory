@@ -81,13 +81,19 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
   writeKnowledge(knowledge);
   const tools = new Map();
   const sections = [];
+  const contexts = [];
   const listeners = new Map();
   const ctx = {
     get: () => undefined,
     systemPrompt: {
       getSectionOrder: () => 2300,
+      getContextOrder: () => 220,
       section(section) {
         sections.push(section);
+        return () => {};
+      },
+      context(entry) {
+        contexts.push(entry);
         return () => {};
       },
     },
@@ -107,6 +113,7 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
     knowledgeRoots: [knowledge],
     sessionMemory: true,
     maxRecallCards: 2,
+    proactiveRecall: true,
   });
   try {
     const recalled = JSON.parse(await tools.get('memory_recall').execute({
@@ -119,21 +126,170 @@ test('memory_recall tool and proactive session recall inject generic knowledge c
       header: { id: 'session-recall', cwd: '/tmp/ws' },
       snapshotEvents: () => [],
     };
-    listeners.get('session/event')(session, {
-      type: 'user/message',
-      data: {
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'We just ran a deploy drill and capacity looks wrong.' }],
-      },
-    });
+    const userMessage = {
+      id: 'user-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'We just ran a deploy drill and capacity looks wrong.' }],
+    };
+    const preStep = listeners.get('agent/pre-step');
+    assert.ok(preStep, 'expected an agent/pre-step listener');
+    const decision = await preStep({
+      agent: { session },
+      messages: [userMessage],
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter', messages: [userMessage] }));
+    assert.equal(decision.kind, 'enter');
+    const recallMessage = decision.messages.find(message => message.source?.kind === 'memory-recall');
+    assert.ok(recallMessage, 'expected a memory-recall message');
+    assert.match(JSON.stringify(recallMessage), /Recalled Knowledge/);
+    assert.match(JSON.stringify(recallMessage), /ENT-001-capacity|case-demo-drill/);
+
+    const repeat = await preStep({
+      agent: { session },
+      messages: [userMessage],
+      turn: 2,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => ({ kind: 'enter', messages: [userMessage] }));
+    assert.equal(repeat.messages.length, 1, 'identical recall block should not be appended twice');
+
     const prompt = sections[0].text({ session: { id: 'session-recall', header: { cwd: '/tmp/ws' } } });
-    assert.match(prompt, /Recalled Knowledge/);
-    assert.match(prompt, /ENT-001-capacity|case-demo-drill/);
-    assert.match(prompt, /session-recall/);
+    assert.doesNotMatch(prompt, /session-recall/);
     assert.doesNotMatch(prompt, /019c6e27-e55b-73d1-87d8-4e01f1f75043/);
+    const contextText = contexts[0].text({ agent: { session } });
+    assert.match(contextText, /Current session id: session-recall/);
+    assert.match(contextText, /Current workspace: \/tmp\/ws/);
+    assert.match(contextText, /MEMORY_SUMMARY BEGINS/);
+    assert.doesNotMatch(contextText, /Recalled Knowledge/);
   } finally {
     cleanup();
   }
+});
+
+test('runtime memory context is frozen per session and proactive recall is opt-in', async () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  writeKnowledge(knowledge);
+  const contexts = [];
+  const listeners = new Map();
+  const ctx = {
+    get: () => undefined,
+    systemPrompt: {
+      getSectionOrder: () => 2300,
+      getContextOrder: () => 220,
+      section: () => () => {},
+      context(entry) {
+        contexts.push(entry);
+        return () => {};
+      },
+    },
+    tools: { register: () => () => {} },
+    on(eventName, listener) { listeners.set(eventName, listener); return () => {}; },
+  };
+  const cleanup = apply(ctx, {
+    rootPath: path.join(root, 'memory'),
+    knowledgeRoots: [knowledge],
+    sessionMemory: true,
+  });
+  try {
+    const session = { header: { id: 'stable-session', cwd: '/tmp/ws' }, snapshotEvents: () => [] };
+    listeners.get('session/event')(session, {
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'deploy drill capacity' }] },
+    });
+    const first = contexts[0].text({ agent: { session } });
+    assert.match(first, /MEMORY_SUMMARY BEGINS/);
+    assert.doesNotMatch(first, /Recalled Knowledge/);
+
+    const store = createMemoryStore({ rootPath: path.join(root, 'memory') });
+    store.addNote({ text: 'A new memory added after session start.', kind: 'fact', title: 'late' });
+    const second = contexts[0].text({ agent: { session } });
+    assert.equal(second, first);
+  } finally {
+    cleanup();
+  }
+});
+
+test('knowledgeExclude skips default index/log/schema/original/archive files', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(path.join(knowledge, 'schema'), { recursive: true });
+  fs.mkdirSync(path.join(knowledge, 'archives'), { recursive: true });
+  const entry = (id, title, body = '') => `---\nid: ${id}\n---\n# ${title}\n\n${body}\n`;
+  fs.writeFileSync(path.join(knowledge, 'real.md'), entry('real', 'needle real', 'real content'));
+  fs.writeFileSync(path.join(knowledge, 'log.md'), entry('log', 'needle log', 'log content'));
+  fs.writeFileSync(path.join(knowledge, 'index.md'), entry('index', 'needle index', 'index content'));
+  fs.writeFileSync(path.join(knowledge, 'schema/field.md'), entry('schema', 'needle schema', 'schema content'));
+  fs.writeFileSync(path.join(knowledge, 'raw-original.md'), entry('original', 'needle original', 'original content'));
+  fs.writeFileSync(path.join(knowledge, 'archives/old.md'), entry('archive', 'needle archive', 'archive content'));
+
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  assert.equal(store.status().knowledge.files, 1);
+  assert.deepEqual(store.recall({ query: 'needle' }).results.map(item => item.id), ['real']);
+
+  const custom = createMemoryStore({
+    rootPath: path.join(root, 'memory-custom'),
+    knowledgeRoots: [knowledge],
+    knowledgeExclude: ['extra.md'],
+  });
+  custom.init();
+  assert.equal(custom.status().knowledge.files, 6);
+  assert.ok(custom.recall({ query: 'needle' }).results.some(item => item.id === 'log'));
+});
+
+test('knowledge cards skip metadata fields and prioritize summary/match/signals/checks', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  fs.writeFileSync(path.join(knowledge, 'entry.md'), `---
+id: entry-1
+type: source
+source_sha256: abcdef123456
+evidence_status: original-checked
+created: 2026-12-01
+updated: 2026-12-02
+---
+# needle guide
+
+## Summary
+
+Useful summary text.
+
+## Details
+
+- **match**：match text
+- **signals**：key=needle
+- **earlier_checks**：check this first
+`);
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  const result = store.recall({ query: 'needle' });
+  assert.equal(result.results.length, 1);
+  const card = result.results[0].card;
+  assert.match(card, /summary: Useful summary text/);
+  assert.match(card, /匹配|match/);
+  assert.match(card, /信号|signals/);
+  assert.match(card, /更早检查|earlier_checks/);
+  assert.doesNotMatch(card, /abcdef123456/);
+  assert.doesNotMatch(card, /source_sha256|evidence_status|created:/);
+  assert.ok(card.indexOf('summary:') < card.indexOf('match:'));
+});
+
+test('minScore filters weak text-only matches and can be overridden', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  fs.writeFileSync(path.join(knowledge, 'strong.md'), `---\nid: strong\n---\n# needle strong\n\nbody\n`);
+  fs.writeFileSync(path.join(knowledge, 'weak.md'), `---\nid: weak\n---\n# weak\n\nneedle\n`);
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  assert.deepEqual(store.recall({ query: 'needle' }).results.map(item => item.id), ['strong']);
+  const all = store.recall({ query: 'needle', minScore: 0 });
+  assert.ok(all.results.some(item => item.id === 'weak'));
 });
 
 test('search uses BM25 scoring, Chinese aliases, and an in-memory cache', () => {
