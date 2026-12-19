@@ -20,9 +20,27 @@ export const DEFAULT_MAX_SUMMARY_CHARS = 12000;
 export const DEFAULT_MAX_SEARCH_RESULTS = 20;
 export const MAX_READ_LIMIT = 500;
 
-const NOTE_KINDS = new Set(['preference', 'decision', 'instruction', 'fact', 'note']);
+const NOTE_KINDS = new Set(['preference', 'decision', 'instruction', 'fact', 'note', 'correction', 'forget']);
 const PREFERENCE_KINDS = new Set(['preference', 'decision', 'instruction']);
 const MAX_FILE_SEARCH_BYTES = 5 * 1024 * 1024;
+const MAX_KNOWLEDGE_FILES = 2000;
+const MAX_KNOWLEDGE_FILE_BYTES = 5 * 1024 * 1024;
+const SUMMARY_SECTION_LIMITS = Object.freeze({
+  preferences: 25,
+  workspaceNotes: 15,
+  reusableKnowledge: 30,
+  failures: 20,
+  sessionInsights: 10,
+});
+
+const DEFAULT_REDACT_PATTERNS = [
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
+  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+  /\b(cookie|set-cookie)\s*[:=]\s*[^\n]+/gi,
+  /\b(authorization)\s*[:=]\s*(?!Bearer\b)[^\s,;]+/gi,
+  /\b(token|sig|signature)=([A-Za-z0-9._~+/-]{12,})/gi,
+];
 
 function expandHome(value) {
   if (value === '~') return os.homedir();
@@ -54,6 +72,20 @@ export function resolveMemoryConfig(input = {}) {
     }
     return value;
   };
+  const pathList = (value) => {
+    const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+    const result = [];
+    for (const item of items) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const resolved = path.resolve(expandHome(item.trim()));
+      if (!result.includes(resolved)) result.push(resolved);
+    }
+    return Object.freeze(result);
+  };
+  const stringList = (value) => {
+    const items = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+    return Object.freeze(items.map(item => String(item)).filter(item => item.length > 0));
+  };
   return Object.freeze({
     rootPath,
     sessionsRoot,
@@ -79,6 +111,13 @@ export function resolveMemoryConfig(input = {}) {
     maxLlmSummaries: positiveInt(raw.maxLlmSummaries, 12, 1, 100, 'maxLlmSummaries'),
     maxLlmNotes: positiveInt(raw.maxLlmNotes, 40, 1, 500, 'maxLlmNotes'),
     maxImportChars: positiveInt(raw.maxImportChars, 30000, 1000, 200000, 'maxImportChars'),
+    knowledgeRoots: pathList(raw.knowledgeRoots),
+    recallEnabled: raw.recallEnabled !== false,
+    maxRecallCards: positiveInt(raw.maxRecallCards, 3, 1, 10, 'maxRecallCards'),
+    recallMaxChars: positiveInt(raw.recallMaxChars, 2200, 400, 20000, 'recallMaxChars'),
+    redactPatterns: stringList(raw.redactPatterns),
+    excludeWorkspaces: pathList(raw.excludeWorkspaces),
+    inactiveStatuses: stringList(raw.inactiveStatuses ?? ['retired', 'archived', 'deprecated', 'obsolete', '失效', '已归档', '废弃']),
   });
 }
 
@@ -114,25 +153,48 @@ function resolveInside(root, relative) {
   return abs;
 }
 
-function redactSecrets(text) {
-  return String(text ?? '')
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[redacted-jwt]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi, 'Bearer [redacted]')
-    .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1$2[redacted]');
+function compileRedactionPatterns(patterns) {
+  const compiled = [];
+  for (const pattern of patterns || []) {
+    if (pattern instanceof RegExp) compiled.push(pattern);
+    else if (typeof pattern === 'string' && pattern.trim()) {
+      try {
+        compiled.push(new RegExp(pattern, 'gi'));
+      } catch {
+        // Ignore invalid user-supplied patterns rather than breaking memory writes.
+      }
+    }
+  }
+  return compiled;
 }
 
-function collapse(text, maxChars) {
-  const value = redactSecrets(text).replace(/\s+/g, ' ').trim();
+function redactSecrets(text, extraPatterns = []) {
+  let value = String(text ?? '');
+  value = value
+    .replace(DEFAULT_REDACT_PATTERNS[0], '[redacted-jwt]')
+    .replace(DEFAULT_REDACT_PATTERNS[1], 'Bearer [redacted]')
+    .replace(DEFAULT_REDACT_PATTERNS[2], '$1$2[redacted]')
+    .replace(DEFAULT_REDACT_PATTERNS[3], '$1: [redacted]')
+    .replace(DEFAULT_REDACT_PATTERNS[4], '$1: [redacted]')
+    .replace(DEFAULT_REDACT_PATTERNS[5], '$1=[redacted]');
+  for (const pattern of compileRedactionPatterns(extraPatterns)) {
+    value = value.replace(pattern, '[redacted]');
+  }
+  return value;
+}
+
+function collapse(text, maxChars, extraPatterns = []) {
+  const value = redactSecrets(text, extraPatterns).replace(/\s+/g, ' ').trim();
   if (maxChars === undefined || value.length <= maxChars) return value;
   return `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
-export function sanitizeText(text, maxChars) {
-  return collapse(text, maxChars);
+export function sanitizeText(text, maxChars, extraPatterns = []) {
+  return collapse(text, maxChars, extraPatterns);
 }
 
-function truncateKeepingLines(text, maxChars) {
-  const value = redactSecrets(text).trim();
+function truncateKeepingLines(text, maxChars, extraPatterns = []) {
+  const value = redactSecrets(text, extraPatterns).trim();
   if (value.length <= maxChars) return value;
   return `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
@@ -197,13 +259,13 @@ export function digestEvents(sessionId, header = {}, events = [], config = resol
     } else if (type === 'turn/end') {
       if (Number.isFinite(data.turn)) turns.add(data.turn);
     } else if (type === 'session/title') {
-      if (typeof data.title === 'string' && data.title.trim()) title = collapse(data.title, 200);
+      if (typeof data.title === 'string' && data.title.trim()) title = collapse(data.title, 200, config.redactPatterns);
     } else if (type === 'user/message') {
       const kind = data.source?.kind;
       if (kind && kind !== 'user') continue;
       const text = extractText(data.content);
       if (!text.trim()) continue;
-      const clean = collapse(text, config.maxUserRequestChars);
+      const clean = collapse(text, config.maxUserRequestChars, config.redactPatterns);
       if (!clean) continue;
       userRequests.push(clean);
       const turn = currentTurn;
@@ -213,7 +275,7 @@ export function digestEvents(sessionId, header = {}, events = [], config = resol
       const turn = Number.isFinite(data.turn) ? data.turn : currentTurn;
       const text = extractText(data.message?.content);
       if (!text.trim()) continue;
-      const clean = collapse(text, config.maxAssistantChars);
+      const clean = collapse(text, config.maxAssistantChars, config.redactPatterns);
       if (!clean) continue;
       lastAssistantByTurn.set(turn, clean);
       turns.add(turn);
@@ -250,8 +312,8 @@ export function digestEvents(sessionId, header = {}, events = [], config = resol
     if (!user && !assistant) continue;
     rawExcerpts.push({
       turn,
-      user: truncateKeepingLines(user, 800),
-      assistant: truncateKeepingLines(assistant, 1000),
+      user: truncateKeepingLines(user, 800, config.redactPatterns),
+      assistant: truncateKeepingLines(assistant, 1000, config.redactPatterns),
     });
   }
   if (rawExcerpts.length === 0) {
@@ -312,6 +374,346 @@ function parseFrontmatter(text) {
   return { meta, body: text.slice(match[0].length) };
 }
 
+function parseMetaList(value) {
+  if (Array.isArray(value)) return value.map(item => String(item).trim()).filter(Boolean);
+  const text = String(value ?? '').trim();
+  if (!text || text === '[]') return [];
+  if (text.startsWith('[') && text.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map(item => String(item).trim()).filter(Boolean);
+    } catch {
+      // Fall back to comma splitting below.
+    }
+  }
+  return text.replace(/^\[|\]$/g, '').split(/[,，]/).map(item => item.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+}
+
+function dedupeStrings(items) {
+  const seen = new Set();
+  const output = [];
+  for (const item of items) {
+    const key = String(item).trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    output.push(item);
+  }
+  return output;
+}
+
+function tokenizeSearchText(text) {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = [];
+  for (const word of lower.match(/[a-z0-9_./:-]+/g) || []) tokens.push(word);
+  for (const run of lower.match(/[\u4e00-\u9fff]+/g) || []) {
+    for (let index = 0; index < run.length; index += 1) {
+      tokens.push(run[index]);
+      if (index + 1 < run.length) tokens.push(run.slice(index, index + 2));
+    }
+  }
+  return tokens;
+}
+
+const RECALL_RESERVED_KEYS = new Set([
+  'query',
+  'signals',
+  'filter',
+  'filters',
+  'limit',
+  'includeInactive',
+  'include_inactive',
+  'includeRetired',
+  'include_retired',
+]);
+
+function normalizeFieldKey(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function splitFieldValues(value) {
+  return parseMetaList(value).map(item => String(item).trim()).filter(Boolean);
+}
+
+function parseKeyValuePairs(value) {
+  const fields = {};
+  for (const part of String(value ?? '').split(/[;；\n]+/)) {
+    const index = part.indexOf('=');
+    if (index <= 0) continue;
+    const key = normalizeFieldKey(part.slice(0, index));
+    const values = splitFieldValues(part.slice(index + 1));
+    if (!key || values.length === 0) continue;
+    fields[key] = [...(fields[key] || []), ...values];
+  }
+  return fields;
+}
+
+function addField(fields, key, values) {
+  if (!key || values.length === 0) return;
+  fields[key] = [...(fields[key] || []), ...values];
+}
+
+function parseStructuredFields(section) {
+  const fields = {};
+  for (const rawLine of String(section ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let match = /^(?:[-*]\s*)?\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/.exec(line);
+    if (!match) match = /^[-*]\s*([^:：\n]{1,60})\s*[:：]\s*(.+)$/.exec(line);
+    if (!match) continue;
+    const key = normalizeFieldKey(match[1]);
+    if (!key || key.startsWith('#')) continue;
+    const value = match[2].trim();
+    if (!value) continue;
+    addField(fields, key, splitFieldValues(value));
+    if (key === 'signals' || key === '信号' || key === 'fields' || key === 'metadata') {
+      for (const [inlineKey, inlineValues] of Object.entries(parseKeyValuePairs(value))) {
+        addField(fields, inlineKey, inlineValues);
+      }
+    }
+  }
+  return fields;
+}
+
+function parseEntryFields(meta, body) {
+  const fields = {};
+  for (const [rawKey, value] of Object.entries(meta || {})) {
+    const key = normalizeFieldKey(rawKey);
+    addField(fields, key, splitFieldValues(value));
+  }
+  for (const [key, values] of Object.entries(parseStructuredFields(body))) {
+    addField(fields, key, values);
+  }
+  return fields;
+}
+
+function entryStatus(fields) {
+  const values = [
+    ...(fields.status || []),
+    ...(fields.state || []),
+    ...(fields['状态'] || []),
+  ];
+  return values.join(' ').trim().toLowerCase();
+}
+
+function isInactiveStatus(status, config) {
+  if (!status) return false;
+  const list = config.inactiveStatuses || [];
+  return list.some(item => status.includes(String(item).toLowerCase()));
+}
+
+function scanKnowledge(roots) {
+  const entries = [];
+  const files = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
+    const markdownFiles = walkFiles(root, (_file, name) => name.endsWith('.md'), {
+      maxDepth: 8,
+      maxFiles: MAX_KNOWLEDGE_FILES,
+      skip: new Set(['.git', '.DS_Store', 'archives', 'log', '.tmp']),
+    });
+    for (const file of markdownFiles) {
+      let stat;
+      try {
+        stat = fs.statSync(file);
+      } catch {
+        continue;
+      }
+      if (stat.size > MAX_KNOWLEDGE_FILE_BYTES) continue;
+      let text;
+      try {
+        text = fs.readFileSync(file, 'utf8');
+      } catch {
+        continue;
+      }
+      files.push(file);
+      const base = path.basename(file, '.md');
+      const { meta, body } = parseFrontmatter(text);
+      const heading = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() || meta.title || base;
+      const explicitId = meta.id || meta.case_id || meta.slug;
+      const sections = [];
+      let sectionMatch;
+      const sectionPattern = /^##\s+(.+)$/gm;
+      while ((sectionMatch = sectionPattern.exec(body)) !== null) {
+        const title = sectionMatch[1].trim();
+        const start = sectionMatch.index + sectionMatch[0].length;
+        const next = /^##\s+/m.exec(body.slice(start));
+        const section = (next ? body.slice(start, start + next.index) : body.slice(start)).trim();
+        sections.push({
+          title,
+          section,
+          fields: parseStructuredFields(section),
+          line: body.slice(0, sectionMatch.index).split(/\r?\n/).length + 1,
+        });
+      }
+      const structuredSections = sections.filter(section => Object.keys(section.fields).length > 0);
+      const isMultiEntry = !explicitId && sections.length > 0 && structuredSections.length >= 2;
+      const isSingleEntry = Boolean(explicitId) || meta.type === 'source' || meta.type === 'document' || meta.type === 'entry' || !isMultiEntry;
+      if (isSingleEntry) {
+        const fields = parseEntryFields(meta, body);
+        const status = entryStatus(fields);
+        const summary = markdownSection(body, 'Summary')
+          || markdownSection(body, '摘要')
+          || body.split(/\r?\n\s*\r?\n/).find(part => part.trim() && !part.trim().startsWith('#'))
+          || '';
+        entries.push({
+          id: explicitId || base,
+          title: heading,
+          status,
+          fields,
+          excerpt: collapse(summary, 420),
+          file,
+          line: 1,
+          text: `${heading}\n${body}`.toLowerCase(),
+        });
+        continue;
+      }
+      for (const section of structuredSections) {
+        const status = entryStatus(section.fields);
+        entries.push({
+          id: section.title,
+          title: section.title,
+          status,
+          fields: section.fields,
+          excerpt: collapse(section.section, 420),
+          file,
+          line: section.line,
+          text: `${section.title}\n${section.section}`.toLowerCase(),
+        });
+      }
+    }
+  }
+  return { entries, files };
+}
+
+function extractQuerySignals(input = {}) {
+  const signals = {};
+  const add = (key, value) => {
+    const normalizedKey = normalizeFieldKey(key);
+    if (!normalizedKey) return;
+    addField(signals, normalizedKey, splitFieldValues(value));
+  };
+  const consume = value => {
+    if (value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      for (const [key, values] of Object.entries(parseKeyValuePairs(value))) add(key, values);
+    } else if (typeof value === 'object' && !Array.isArray(value)) {
+      for (const [key, item] of Object.entries(value)) add(key, item);
+    }
+  };
+  consume(input.signals);
+  consume(input.filter);
+  consume(input.filters);
+  for (const [key, value] of Object.entries(input)) {
+    if (RECALL_RESERVED_KEYS.has(key)) continue;
+    add(key, value);
+  }
+  const queryText = typeof input.query === 'string' ? input.query : '';
+  for (const [key, values] of Object.entries(parseKeyValuePairs(queryText))) add(key, values);
+  return signals;
+}
+
+function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
+  let score = 0;
+  const matched = [];
+  for (const [key, values] of Object.entries(querySignals)) {
+    const candidateKeys = new Set([key]);
+    if (key.endsWith('s')) candidateKeys.add(key.slice(0, -1));
+    else {
+      candidateKeys.add(`${key}s`);
+      if (key.endsWith('y')) candidateKeys.add(`${key.slice(0, -1)}ies`);
+    }
+    const entryValues = [...candidateKeys].flatMap(candidate => entry.fields[candidate] || []);
+    if (entryValues.length === 0) continue;
+    for (const value of values) {
+      const lowered = String(value).toLowerCase();
+      if (entryValues.some(candidate => {
+        const normalized = String(candidate).toLowerCase();
+        return normalized === lowered || normalized.includes(lowered);
+      })) {
+        score += 4;
+        matched.push(`${key}=${value}`);
+      }
+    }
+  }
+  if (queryTokens.length) {
+    let tokenHits = 0;
+    for (const token of queryTokens) {
+      if (entry.text.includes(token)) tokenHits += 1;
+    }
+    if (tokenHits) {
+      const lengthFactor = Math.sqrt(Math.max(1, entry.text.length / 2000));
+      score += Math.min(8, tokenHits * 0.5) / lengthFactor;
+      matched.push(`text=${tokenHits}`);
+    }
+    const titleLower = `${entry.id} ${entry.title}`.toLowerCase();
+    const titleHits = queryTokens.filter(token => titleLower.includes(token)).length;
+    if (titleHits) {
+      score += Math.min(6, titleHits * 1.5);
+      matched.push(`title=${titleHits}`);
+    }
+  }
+  return { score, matched: dedupeStrings(matched) };
+}
+
+function renderKnowledgeCard(entry) {
+  const lines = [`### ${entry.id}${entry.title && entry.title !== entry.id ? ` — ${entry.title}` : ''}${entry.status ? ` [${entry.status}]` : ''}`, ''];
+  const skip = new Set(['id', 'title', 'status', 'state', '状态']);
+  let shown = 0;
+  for (const [key, values] of Object.entries(entry.fields)) {
+    if (skip.has(key) || values.length === 0 || shown >= 12) continue;
+    lines.push(`- ${key}: ${collapse(values.join(', '), 300)}`);
+    shown += 1;
+  }
+  if (entry.excerpt) lines.push(`- excerpt: ${entry.excerpt}`);
+  lines.push(`- file: ${entry.file}${entry.line > 1 ? `:${entry.line}` : ''}`);
+  return lines.join('\n');
+}
+
+function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) {
+  const queryText = typeof input.query === 'string' ? input.query : '';
+  const querySignals = extractQuerySignals(input);
+  const rawQueryTokens = tokenizeSearchText(queryText);
+  const hasCjkBigram = rawQueryTokens.some(token => /^[\u4e00-\u9fff]{2}$/.test(token));
+  const queryTokens = dedupeStrings(hasCjkBigram
+    ? rawQueryTokens.filter(token => !/^[\u4e00-\u9fff]$/.test(token))
+    : rawQueryTokens).slice(0, 40);
+  const includeInactive = input.includeInactive === true
+    || input.include_inactive === true
+    || input.includeRetired === true
+    || input.include_retired === true;
+  const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 20) : config.maxRecallCards;
+  const results = [];
+  for (const entry of knowledge.entries) {
+    if (!includeInactive && isInactiveStatus(entry.status, config)) continue;
+    const { score, matched } = scoreKnowledgeEntry(entry, querySignals, queryTokens);
+    if (score > 0) results.push({ ...entry, score, matched });
+  }
+  results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  const top = results.slice(0, limit);
+  return {
+    ok: true,
+    query: queryText,
+    signals: querySignals,
+    results: top.map(entry => ({
+      id: entry.id,
+      title: entry.title,
+      status: entry.status,
+      score: Number(entry.score.toFixed(2)),
+      matched: entry.matched,
+      fields: entry.fields,
+      file: entry.file,
+      line: entry.line,
+      card: renderKnowledgeCard(entry),
+    })),
+    total: results.length,
+    filesScanned: knowledge.files.length,
+  };
+}
+
 function markdownSection(body, heading) {
   const pattern = new RegExp(`^## ${heading}\\s*$`, 'm');
   const match = pattern.exec(body);
@@ -331,7 +733,7 @@ function listLines(section) {
     .filter(Boolean);
 }
 
-function renderSessionSummary(digest, llm = null) {
+function renderSessionSummary(digest, llm = null, patterns = []) {
   const meta = {
     session_id: digest.sessionId,
     cwd: digest.cwd,
@@ -343,9 +745,9 @@ function renderSessionSummary(digest, llm = null) {
       ...llm.outcome ? { outcome: llm.outcome } : {},
     },
   };
-  const lines = [serializeFrontmatter(meta), `# ${collapse(digest.title, 200)}`, ''];
+  const lines = [serializeFrontmatter(meta), `# ${collapse(digest.title, 200, patterns)}`, ''];
   if (llm !== null) {
-    lines.push('## Task', '', collapse(llm.task || digest.title, 500), '');
+    lines.push('## Task', '', collapse(llm.task || digest.title, 500, patterns), '');
     lines.push('## Outcome', '', llm.outcome || 'unknown', '');
   }
   lines.push('## User requests', '');
@@ -366,7 +768,7 @@ function renderSessionSummary(digest, llm = null) {
     for (const [heading, items] of extraSections) {
       lines.push('', `## ${heading}`, '');
       if (!Array.isArray(items) || items.length === 0) lines.push('(none)');
-      else for (const item of items) lines.push(`- ${collapse(item, 1000)}`);
+      else for (const item of items) lines.push(`- ${collapse(item, 1000, patterns)}`);
     }
   }
   lines.push('', '## Tools used', '');
@@ -408,42 +810,41 @@ function parseSummary(text) {
   };
 }
 
-function normalizeStringArray(value, maxItems = 200, maxChars = 1000) {
+function normalizeStringArray(value, maxItems = 200, maxChars = 1000, patterns = []) {
   if (!Array.isArray(value)) return [];
-  return value
-    .map(item => collapse(typeof item === 'string' ? item : JSON.stringify(item), maxChars))
-    .filter(Boolean)
-    .slice(0, maxItems);
+  return dedupeStrings(value
+    .map(item => collapse(typeof item === 'string' ? item : JSON.stringify(item), maxChars, patterns))
+    .filter(Boolean)).slice(0, maxItems);
 }
 
-export function normalizeConsolidated(value) {
+export function normalizeConsolidated(value, patterns = []) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const workspaceNotes = [];
   const rawNotes = value.workspace_notes ?? value.workspaceNotes;
   if (Array.isArray(rawNotes)) {
     for (const entry of rawNotes) {
       if (typeof entry === 'string') {
-        const text = collapse(entry, 1000);
+        const text = collapse(entry, 1000, patterns);
         if (text) workspaceNotes.push({ cwd: 'global', items: [text] });
       } else if (entry && typeof entry === 'object') {
         const cwd = typeof entry.cwd === 'string' && entry.cwd.trim() ? entry.cwd.trim() : 'global';
-        const items = normalizeStringArray(entry.items ?? entry.notes ?? [], 100, 1000);
+        const items = normalizeStringArray(entry.items ?? entry.notes ?? [], 100, 1000, patterns);
         if (items.length) workspaceNotes.push({ cwd, items });
       }
     }
   } else if (rawNotes && typeof rawNotes === 'object') {
     for (const [cwd, items] of Object.entries(rawNotes)) {
-      const normalized = normalizeStringArray(Array.isArray(items) ? items : [items], 100, 1000);
+      const normalized = normalizeStringArray(Array.isArray(items) ? items : [items], 100, 1000, patterns);
       if (normalized.length) workspaceNotes.push({ cwd: cwd || 'global', items: normalized });
     }
   }
   return {
-    profile: collapse(typeof value.profile === 'string' ? value.profile : '', 4000),
-    preferences: normalizeStringArray(value.preferences, 200, 1000),
+    profile: collapse(typeof value.profile === 'string' ? value.profile : '', 4000, patterns),
+    preferences: normalizeStringArray(value.preferences, 200, 1000, patterns),
     workspaceNotes,
-    reusableKnowledge: normalizeStringArray(value.reusable_knowledge ?? value.reusableKnowledge, 300, 1000),
-    failures: normalizeStringArray(value.failures, 200, 1000),
-    sessionInsights: normalizeStringArray(value.session_insights ?? value.sessionInsights, 200, 1000),
+    reusableKnowledge: normalizeStringArray(value.reusable_knowledge ?? value.reusableKnowledge, 300, 1000, patterns),
+    failures: normalizeStringArray(value.failures, 200, 1000, patterns),
+    sessionInsights: normalizeStringArray(value.session_insights ?? value.sessionInsights, 200, 1000, patterns),
   };
 }
 
@@ -549,6 +950,8 @@ export function createMemoryStore(inputConfig = {}) {
     errors: path.join(root, 'errors.log'),
   };
   let summaryCache = { mtimeMs: -1, size: -1, text: '' };
+  const searchCache = new Map();
+  let knowledgeCache = { signature: '', data: null };
 
   function ensureLayout() {
     ensureDir(root);
@@ -565,12 +968,13 @@ export function createMemoryStore(inputConfig = {}) {
           sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
           lastConsolidatedAt: parsed.lastConsolidatedAt || null,
           llm: parsed.llm && typeof parsed.llm === 'object' ? parsed.llm : null,
+          recall: parsed.recall && typeof parsed.recall === 'object' ? parsed.recall : null,
         };
       }
     } catch {
       // Missing or corrupt state is rebuilt below.
     }
-    return { version: 1, sessions: {}, lastConsolidatedAt: null, llm: null };
+    return { version: 1, sessions: {}, lastConsolidatedAt: null, llm: null, recall: null };
   }
 
   function saveState(state) {
@@ -598,6 +1002,7 @@ export function createMemoryStore(inputConfig = {}) {
       const stat = fs.statSync(filePath);
       const kind = NOTE_KINDS.has(meta.kind) ? meta.kind : 'note';
       const tags = meta.tags ? meta.tags.split(',').map(tag => tag.trim()).filter(Boolean) : [];
+      if (meta.status === 'archived') continue;
       notes.push({
         name,
         file: `notes/${name}`,
@@ -607,6 +1012,7 @@ export function createMemoryStore(inputConfig = {}) {
         cwd: meta.cwd || '',
         sessionId: meta.session_id || '',
         kind,
+        status: meta.status || 'active',
         tags,
         content: body.trim(),
       });
@@ -653,51 +1059,53 @@ export function createMemoryStore(inputConfig = {}) {
 
   function buildSummary(notes, summaries, consolidated = null) {
     const lines = ['v1', ''];
+    const clean = (text, maxChars) => collapse(text, maxChars, config.redactPatterns);
+    const take = (items, limit) => dedupeStrings(items).slice(0, limit);
     if (consolidated) {
-      lines.push('## User Profile', '', consolidated.profile || '(none)', '');
+      lines.push('## User Profile', '', clean(consolidated.profile || '(none)', 2000), '');
       lines.push('## User Preferences', '');
       if (consolidated.preferences.length === 0) lines.push('(none)');
-      else for (const item of consolidated.preferences) lines.push(`- ${collapse(item, 800)}`);
+      else for (const item of take(consolidated.preferences, SUMMARY_SECTION_LIMITS.preferences)) lines.push(`- ${clean(item, 800)}`);
       lines.push('', '## Workspace Notes', '');
       if (consolidated.workspaceNotes.length === 0) lines.push('(none)');
       else {
         for (const group of consolidated.workspaceNotes) {
           lines.push(`### ${group.cwd}`, '');
-          for (const item of group.items) lines.push(`- ${collapse(item, 800)}`);
+          for (const item of take(group.items, SUMMARY_SECTION_LIMITS.workspaceNotes)) lines.push(`- ${clean(item, 800)}`);
           lines.push('');
         }
       }
       lines.push('## Reusable Knowledge', '');
       if (consolidated.reusableKnowledge.length === 0) lines.push('(none)');
-      else for (const item of consolidated.reusableKnowledge) lines.push(`- ${collapse(item, 800)}`);
+      else for (const item of take(consolidated.reusableKnowledge, SUMMARY_SECTION_LIMITS.reusableKnowledge)) lines.push(`- ${clean(item, 800)}`);
       lines.push('', '## Failures and How to Do Differently', '');
       if (consolidated.failures.length === 0) lines.push('(none)');
-      else for (const item of consolidated.failures) lines.push(`- ${collapse(item, 800)}`);
+      else for (const item of take(consolidated.failures, SUMMARY_SECTION_LIMITS.failures)) lines.push(`- ${clean(item, 800)}`);
       if (consolidated.sessionInsights.length) {
         lines.push('', '## Session Insights', '');
-        for (const item of consolidated.sessionInsights) lines.push(`- ${collapse(item, 800)}`);
+        for (const item of take(consolidated.sessionInsights, SUMMARY_SECTION_LIMITS.sessionInsights)) lines.push(`- ${clean(item, 800)}`);
       }
       const haystack = JSON.stringify(consolidated).toLowerCase();
       const unrepresented = notes.filter(note => {
-        const needle = collapse(note.content, 120).toLowerCase().slice(0, 40);
+        const needle = clean(note.content, 120).toLowerCase().slice(0, 40);
         return needle.length > 0 && !haystack.includes(needle);
       }).slice(0, config.maxSummaryNotes);
       if (unrepresented.length) {
         lines.push('', '## Explicit Notes', '');
         for (const note of unrepresented) {
           const cwd = note.cwd ? `; cwd: ${note.cwd}` : '';
-          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file}${cwd})`);
+          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${clean(note.content, 600)} (note: ${note.file}${cwd})`);
         }
       }
     } else {
-      const preferences = notes.filter(note => PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
+      const preferences = notes.filter(note => PREFERENCE_KINDS.has(note.kind)).slice(0, Math.min(config.maxSummaryNotes, SUMMARY_SECTION_LIMITS.preferences));
       const workspaceNotes = notes.filter(note => !PREFERENCE_KINDS.has(note.kind)).slice(0, config.maxSummaryNotes);
       lines.push('## User Profile', '');
       if (preferences.length === 0) lines.push('- (no explicit preferences recorded yet)', '');
       else {
         for (const note of preferences) {
           const cwd = note.cwd ? `; cwd: ${note.cwd}` : '';
-          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file}${cwd})`);
+          lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${clean(note.content, 600)} (note: ${note.file}${cwd})`);
         }
       }
       lines.push('', '## Workspace Notes', '');
@@ -712,7 +1120,7 @@ export function createMemoryStore(inputConfig = {}) {
         for (const cwd of [...grouped.keys()].sort()) {
           lines.push(`### ${cwd}`, '');
           for (const note of grouped.get(cwd)) {
-            lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${collapse(note.content, 600)} (note: ${note.file})`);
+            lines.push(`- [${dateOnly(note.date)}] [${note.kind}] ${clean(note.content, 600)} (note: ${note.file})`);
           }
           lines.push('');
         }
@@ -732,9 +1140,9 @@ export function createMemoryStore(inputConfig = {}) {
         for (const cwd of [...grouped.keys()].sort()) {
           lines.push(`### ${cwd}`, '');
           for (const summary of grouped.get(cwd)) {
-            const request = summary.task ? collapse(summary.task, 180) : summary.userRequests[0] ? collapse(summary.userRequests[0], 180) : 'no user request';
+            const request = summary.task ? clean(summary.task, 180) : summary.userRequests[0] ? clean(summary.userRequests[0], 180) : 'no user request';
             const outcome = summary.outcome ? `; outcome: ${summary.outcome}` : '';
-            lines.push(`- [${dateOnly(summary.date)}] ${collapse(summary.title, 160)} — ${request} (${summary.turns} turns${outcome}; summary: ${summary.file})`);
+            lines.push(`- [${dateOnly(summary.date)}] ${clean(summary.title, 160)} — ${request} (${summary.turns} turns${outcome}; summary: ${summary.file})`);
           }
           lines.push('');
         }
@@ -756,6 +1164,7 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function buildRegistry(notes, summaries, consolidated = null) {
+    const clean = (text, maxChars) => collapse(text, maxChars, config.redactPatterns);
     const lines = [
       '# DSH Memory Registry',
       '',
@@ -765,33 +1174,34 @@ export function createMemoryStore(inputConfig = {}) {
     ];
     if (consolidated) {
       lines.push('## Consolidated Knowledge', '');
+      lines.push('Model-consolidated summary derived from notes and rollout summaries; open the cited note/session files when precision matters.', '');
       if (consolidated.profile) lines.push('### User profile', '', consolidated.profile, '');
       if (consolidated.preferences.length) {
         lines.push('### User preferences', '');
-        for (const item of consolidated.preferences) lines.push(`- ${collapse(item, 1000)}`);
+        for (const item of consolidated.preferences) lines.push(`- ${clean(item, 1000)}`);
         lines.push('');
       }
       if (consolidated.workspaceNotes.length) {
         lines.push('### Workspace notes', '');
         for (const group of consolidated.workspaceNotes) {
           lines.push(`#### ${group.cwd}`, '');
-          for (const item of group.items) lines.push(`- ${collapse(item, 1000)}`);
+          for (const item of group.items) lines.push(`- ${clean(item, 1000)}`);
           lines.push('');
         }
       }
       if (consolidated.reusableKnowledge.length) {
         lines.push('### Reusable knowledge', '');
-        for (const item of consolidated.reusableKnowledge) lines.push(`- ${collapse(item, 1000)}`);
+        for (const item of consolidated.reusableKnowledge) lines.push(`- ${clean(item, 1000)}`);
         lines.push('');
       }
       if (consolidated.failures.length) {
         lines.push('### Failures and how to do differently', '');
-        for (const item of consolidated.failures) lines.push(`- ${collapse(item, 1000)}`);
+        for (const item of consolidated.failures) lines.push(`- ${clean(item, 1000)}`);
         lines.push('');
       }
       if (consolidated.sessionInsights.length) {
         lines.push('### Session insights', '');
-        for (const item of consolidated.sessionInsights) lines.push(`- ${collapse(item, 1000)}`);
+        for (const item of consolidated.sessionInsights) lines.push(`- ${clean(item, 1000)}`);
         lines.push('');
       }
     }
@@ -805,7 +1215,7 @@ export function createMemoryStore(inputConfig = {}) {
         if (note.sessionId) lines.push(`- session_id: ${note.sessionId}`);
         lines.push(`- kind: ${note.kind}`);
         if (note.tags.length) lines.push(`- tags: ${note.tags.join(', ')}`);
-        lines.push('', truncateKeepingLines(note.content, 4000), '');
+        lines.push('', truncateKeepingLines(note.content, 4000, config.redactPatterns), '');
       }
     }
     if (config.sessionMemory) {
@@ -821,27 +1231,27 @@ export function createMemoryStore(inputConfig = {}) {
         for (const cwd of [...grouped.keys()].sort()) {
           lines.push(`### ${cwd}`, '');
           for (const summary of grouped.get(cwd)) {
-            lines.push(`#### ${collapse(summary.title, 200)}`, '');
+            lines.push(`#### ${clean(summary.title, 200)}`, '');
             lines.push(`- session_id: ${summary.sessionId}`);
             lines.push(`- updated_at: ${isoDate(summary.date)}`);
             lines.push(`- summary: ${summary.file}`);
-            if (summary.task) lines.push(`- task: ${collapse(summary.task, 400)}`);
+            if (summary.task) lines.push(`- task: ${clean(summary.task, 400)}`);
             if (summary.outcome) lines.push(`- outcome: ${summary.outcome}`);
             if (summary.llmExtracted) lines.push('- extracted_by: model');
             if (summary.userRequests.length) {
-              lines.push(`- user requests: ${summary.userRequests.slice(0, 5).map(item => collapse(item, 220)).join(' | ')}`);
+              lines.push(`- user requests: ${summary.userRequests.slice(0, 5).map(item => clean(item, 220)).join(' | ')}`);
             }
             if (summary.assistantOutcomes.length) {
-              lines.push(`- assistant outcomes: ${summary.assistantOutcomes.slice(-3).map(item => collapse(item, 260)).join(' | ')}`);
+              lines.push(`- assistant outcomes: ${summary.assistantOutcomes.slice(-3).map(item => clean(item, 260)).join(' | ')}`);
             }
             if (summary.preferenceSignals.length) {
-              lines.push(`- preference signals: ${summary.preferenceSignals.slice(0, 8).map(item => collapse(item, 260)).join(' | ')}`);
+              lines.push(`- preference signals: ${summary.preferenceSignals.slice(0, 8).map(item => clean(item, 260)).join(' | ')}`);
             }
             if (summary.reusableKnowledge.length) {
-              lines.push(`- reusable knowledge: ${summary.reusableKnowledge.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
+              lines.push(`- reusable knowledge: ${summary.reusableKnowledge.slice(0, 8).map(item => clean(item, 300)).join(' | ')}`);
             }
             if (summary.failures.length) {
-              lines.push(`- failures: ${summary.failures.slice(0, 8).map(item => collapse(item, 300)).join(' | ')}`);
+              lines.push(`- failures: ${summary.failures.slice(0, 8).map(item => clean(item, 300)).join(' | ')}`);
             }
             if (summary.tools.length) lines.push(`- tools: ${summary.tools.join(', ')}`);
             if (summary.files.length) lines.push(`- files: ${summary.files.slice(0, 20).join(', ')}`);
@@ -917,7 +1327,7 @@ export function createMemoryStore(inputConfig = {}) {
   function readConsolidated() {
     try {
       const parsed = JSON.parse(fs.readFileSync(paths.consolidated, 'utf8'));
-      return normalizeConsolidated(parsed);
+      return normalizeConsolidated(parsed, config.redactPatterns);
     } catch {
       return null;
     }
@@ -949,7 +1359,7 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function saveConsolidated(value) {
-    const normalized = normalizeConsolidated(value);
+    const normalized = normalizeConsolidated(value, config.redactPatterns);
     if (!normalized) throw new Error('consolidated memory must be a JSON object');
     const stored = { version: 1, updatedAt: new Date().toISOString(), ...normalized };
     writeAtomic(paths.consolidated, `${JSON.stringify(stored, null, 2)}\n`);
@@ -988,6 +1398,7 @@ export function createMemoryStore(inputConfig = {}) {
   function status() {
     const state = loadState();
     const consolidated = readConsolidated();
+    const knowledge = getKnowledgeIndex();
     const sizeOf = file => {
       try {
         return fs.statSync(file).size;
@@ -1001,6 +1412,14 @@ export function createMemoryStore(inputConfig = {}) {
       autoSummarize: config.autoSummarize,
       sessionMemory: config.sessionMemory,
       maxSummaryChars: config.maxSummaryChars,
+      knowledgeRoots: [...config.knowledgeRoots],
+      recallEnabled: config.recallEnabled,
+      maxRecallCards: config.maxRecallCards,
+      knowledge: {
+        entries: knowledge.entries.length,
+        files: knowledge.files.length,
+      },
+      searchCacheFiles: searchCache.size,
       llmExtract: config.llmExtract,
       llmConsolidate: config.llmConsolidate,
       extractRoute: config.extractProvider && config.extractModel
@@ -1026,6 +1445,7 @@ export function createMemoryStore(inputConfig = {}) {
         counts: item.counts,
       })),
       llm: state.llm || null,
+      lastRecall: state.recall || null,
       lastConsolidatedAt: state.lastConsolidatedAt,
       files: {
         summary: paths.summary,
@@ -1059,7 +1479,7 @@ export function createMemoryStore(inputConfig = {}) {
       }
     }
     const file = `rollout_summaries/${name}`;
-    writeAtomic(path.join(paths.summaries, name), renderSessionSummary(digest, llm));
+    writeAtomic(path.join(paths.summaries, name), renderSessionSummary(digest, llm, config.redactPatterns));
     state.sessions[digest.sessionId] = {
       file,
       cwd: digest.cwd,
@@ -1205,10 +1625,101 @@ export function createMemoryStore(inputConfig = {}) {
     }
   }
 
-  function renderPrompt(cwd) {
+  function getKnowledgeIndex() {
+    const roots = config.knowledgeRoots;
+    if (!roots.length) return { entries: [], files: [] };
+    const signature = roots.map(root => {
+      if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return `${root}:missing`;
+      const files = walkFiles(root, (_file, name) => name.endsWith('.md'), {
+        maxDepth: 8,
+        maxFiles: MAX_KNOWLEDGE_FILES,
+        skip: new Set(['.git', '.DS_Store', 'archives', 'log', '.tmp']),
+      });
+      return `${root}:${files.map(file => {
+        try {
+          const stat = fs.statSync(file);
+          return `${file}:${stat.mtimeMs}:${stat.size}`;
+        } catch {
+          return `${file}:gone`;
+        }
+      }).join('|')}`;
+    }).join('||');
+    if (knowledgeCache.signature !== signature) {
+      knowledgeCache = { signature, data: scanKnowledge(roots) };
+    }
+    return knowledgeCache.data;
+  }
+
+  function recordRecall(result) {
+    if (!result || !result.results?.length) return;
+    const state = loadState();
+    state.recall = {
+      at: new Date().toISOString(),
+      query: result.query || '',
+      signals: result.signals || {},
+      results: result.results.map(item => item.id),
+    };
+    saveState(state);
+  }
+
+  function recall(input = {}) {
+    if (!config.recallEnabled) {
+      return { ok: true, disabled: true, query: input.query || '', signals: {}, results: [], total: 0, filesScanned: 0 };
+    }
+    const result = recallKnowledge(getKnowledgeIndex(), input, config);
+    recordRecall(result);
+    return result;
+  }
+
+  function buildRecallBlock(input = {}) {
+    const result = recall(input);
+    const max = Math.min(config.maxRecallCards, 10);
+    const cards = result.results.slice(0, max).map(item => item.card);
+    if (!cards.length) return { block: '', result };
+    let block = cards.join('\n\n');
+    if (block.length > config.recallMaxChars) block = `${block.slice(0, Math.max(0, config.recallMaxChars - 1))}…`;
+    return { block, result };
+  }
+
+  function archiveNote(input = {}) {
+    ensureLayout();
+    const rawPath = typeof input.path === 'string' ? input.path.trim() : '';
+    if (!rawPath) throw new Error('memory_forget path must be non-empty');
+    const relative = rawPath.replace(/^notes\//, '');
+    const source = resolveInside(paths.notes, relative);
+    if (!fs.existsSync(source) || !fs.statSync(source).isFile()) throw new Error(`note not found: ${rawPath}`);
+    const archiveDir = path.join(paths.notes, 'archive');
+    ensureDir(archiveDir);
+    let target = path.join(archiveDir, path.basename(source));
+    if (fs.existsSync(target)) {
+      const stamp = compactTimestamp();
+      target = path.join(archiveDir, `${path.basename(source, '.md')}-${stamp}.md`);
+    }
+    const { meta, body } = parseFrontmatter(fs.readFileSync(source, 'utf8'));
+    const nextMeta = {
+      ...meta,
+      status: 'archived',
+      archived_at: new Date().toISOString(),
+      ...typeof input.reason === 'string' && input.reason.trim() ? { archive_reason: input.reason.trim() } : {},
+    };
+    writeAtomic(target, `${serializeFrontmatter(nextMeta)}\n${body.trimEnd()}\n`);
+    fs.rmSync(source, { force: true });
+    const consolidated = consolidate();
+    return {
+      ok: true,
+      from: path.relative(root, source).split(path.sep).join('/'),
+      archived: path.relative(root, target).split(path.sep).join('/'),
+      reason: typeof input.reason === 'string' ? input.reason.trim() : '',
+      consolidated,
+    };
+  }
+
+  function renderPrompt(cwd, options = {}) {
     const summary = readSummary() || 'No memory has been recorded yet.';
     const injected = truncateMiddle(summary, config.maxSummaryChars);
     const workspace = cwd || process.cwd();
+    const sessionId = typeof options.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : '<session-id>';
+    const recallBlock = typeof options.recallBlock === 'string' ? options.recallBlock.trim() : '';
     return [
       '## Memory',
       '',
@@ -1234,6 +1745,15 @@ export function createMemoryStore(inputConfig = {}) {
       '3. Only if MEMORY.md points to a relevant file, open 1-2 files under rollout_summaries/ or notes/ with memory_read.',
       '4. If there are no relevant hits, stop memory lookup and continue normally.',
       'Keep the lookup lightweight (ideally <= 4-6 steps).',
+      ...(config.recallEnabled && config.knowledgeRoots.length
+        ? [
+            '',
+            'Structured knowledge recall:',
+            `- Structured knowledge is indexed from: ${config.knowledgeRoots.join(', ')}`,
+            '- When the task may match indexed knowledge, call memory_recall with a free-text query and/or structured signals (key=value or a signals object) before broad exploration; proactive recall may also be injected below.',
+            '- Historical entries are prior reference, not proof about the current task. Verify against current evidence.',
+          ]
+        : []),
       '',
       'Verification and staleness:',
       '- Memory is historical context, not proof of current behavior.',
@@ -1248,7 +1768,7 @@ export function createMemoryStore(inputConfig = {}) {
       'rollout_summaries/example.md:8-10|note=[short reason]',
       '</entries>',
       '<session_ids>',
-      '019c6e27-e55b-73d1-87d8-4e01f1f75043',
+      sessionId,
       '</session_ids>',
       '</dsh-mem-citation>',
       '```',
@@ -1256,11 +1776,20 @@ export function createMemoryStore(inputConfig = {}) {
       '',
       'Updating memories:',
       '- Update memory ONLY when the user explicitly asks to remember, forget, or correct something.',
-      '- Use memory_note to append a small note under notes/; do not edit generated memory files directly.',
+      '- Use memory_note to append a small note under notes/ (use kind=correction or forget for corrections/forget requests); do not edit generated memory files directly.',
+      '- Use memory_forget to archive an existing note by path when the user explicitly asks to forget it.',
       '- Use memory_consolidate to run model-based memory merging; to rebuild from existing sessions, use memory_ingest; to inspect counts and paths, use memory_status.',
       '',
       `Current workspace: ${workspace}`,
       '',
+      ...(recallBlock ? [
+        '## Recalled Knowledge',
+        '',
+        'Historical reference from configured knowledge roots; verify against current evidence before relying on it.',
+        '',
+        recallBlock,
+        '',
+      ] : []),
       '========= MEMORY_SUMMARY BEGINS =========',
       injected.trimEnd(),
       '========= MEMORY_SUMMARY ENDS =========',
@@ -1276,6 +1805,7 @@ export function createMemoryStore(inputConfig = {}) {
     const scope = ['all', 'registry', 'summary', 'summaries', 'notes', 'raw', 'imports'].includes(input.scope) ? input.scope : 'all';
     const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 100) : DEFAULT_MAX_SEARCH_RESULTS;
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const queryTokens = dedupeStrings(tokenizeSearchText(query));
     const files = [];
     const add = rel => {
       const abs = path.join(root, rel);
@@ -1297,8 +1827,18 @@ export function createMemoryStore(inputConfig = {}) {
         }
       }
     }
-    const results = [];
-    let total = 0;
+    const termMatches = (term, lower, tokenSet) => {
+      if (lower.includes(term)) return true;
+      if (!/[\u4e00-\u9fff]/.test(term)) return false;
+      const subTokens = dedupeStrings(tokenizeSearchText(term)).filter(token => token.length > 1 || term.length === 1);
+      if (!subTokens.length) return false;
+      const hits = subTokens.filter(token => tokenSet.has(token)).length;
+      return hits / subTokens.length >= 0.5;
+    };
+    const pathWeight = rel => rel === 'MEMORY.md' ? 3 : rel.startsWith('rollout_summaries/') ? 2 : rel.startsWith('notes/') ? 2 : 1;
+    const documents = [];
+    let totalLines = 0;
+    let totalTokens = 0;
     for (const file of files) {
       let stat;
       try {
@@ -1307,30 +1847,89 @@ export function createMemoryStore(inputConfig = {}) {
         continue;
       }
       if (stat.size > MAX_FILE_SEARCH_BYTES) continue;
-      let lines;
-      try {
-        lines = fs.readFileSync(file.abs, 'utf8').split(/\r?\n/);
-      } catch {
-        continue;
+      let cached = searchCache.get(file.rel);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        let raw;
+        try {
+          raw = fs.readFileSync(file.abs, 'utf8');
+        } catch {
+          continue;
+        }
+        const lines = raw.split(/\r?\n/).map((text, index) => {
+          const lower = text.toLowerCase();
+          const tokens = tokenizeSearchText(text);
+          return { number: index + 1, text, lower, tokens, tokenSet: new Set(tokens) };
+        });
+        cached = { mtimeMs: stat.mtimeMs, size: stat.size, lines };
+        searchCache.set(file.rel, cached);
       }
-      let fileMatches = 0;
+      const lines = cached.lines;
+      totalLines += lines.length;
+      for (const line of lines) totalTokens += line.tokens.length;
+      const candidates = [];
       for (let index = 0; index < lines.length; index += 1) {
-        const lower = lines[index].toLowerCase();
-        if (!terms.every(term => lower.includes(term))) continue;
-        fileMatches += 1;
-        total += 1;
-        if (fileMatches <= 8) {
-          results.push({
-            path: file.rel,
-            line: index + 1,
-            text: collapse(lines[index], 240),
-          });
+        const line = lines[index];
+        let matched = terms.filter(term => termMatches(term, line.lower, line.tokenSet));
+        let crossLine = false;
+        let windowText = line.lower;
+        let windowTokens = line.tokens;
+        if (matched.length / terms.length < 0.6) {
+          const windowLines = lines.slice(Math.max(0, index - 1), Math.min(lines.length, index + 2));
+          const joined = windowLines.map(item => item.lower).join('\n');
+          const joinedMatched = terms.filter(term => termMatches(term, joined, new Set(windowLines.flatMap(item => item.tokens))));
+          if (joinedMatched.length > matched.length && joinedMatched.length / terms.length >= 0.6) {
+            matched = joinedMatched;
+            crossLine = true;
+            windowText = joined;
+            windowTokens = windowLines.flatMap(item => item.tokens);
+          }
+        }
+        if (matched.length === 0 || matched.length / terms.length < 0.6) continue;
+        candidates.push({ line, matched, crossLine, windowText, windowTokens });
+      }
+      if (candidates.length) documents.push({ file, lines, candidates });
+    }
+    const df = new Map();
+    for (const document of documents) {
+      for (const line of document.lines) {
+        for (const token of new Set(line.tokens)) {
+          if (queryTokens.includes(token)) df.set(token, (df.get(token) || 0) + 1);
         }
       }
     }
+    const avgLength = totalLines > 0 ? Math.max(1, totalTokens / totalLines) : 1;
+    const results = [];
+    let total = 0;
+    for (const document of documents) {
+      for (const candidate of document.candidates) {
+        const { line, matched, crossLine, windowText, windowTokens } = candidate;
+        total += 1;
+        const frequency = new Map();
+        for (const token of windowTokens) {
+          if (queryTokens.includes(token)) frequency.set(token, (frequency.get(token) || 0) + 1);
+        }
+        let score = matched.length * 1.5;
+        for (const term of matched) score += windowText.includes(term) ? 1 : 0;
+        for (const token of queryTokens) {
+          const tf = frequency.get(token) || 0;
+          if (!tf) continue;
+          const documentFrequency = df.get(token) || 1;
+          const idf = Math.log(1 + (totalLines - documentFrequency + 0.5) / (documentFrequency + 0.5));
+          score += idf * (tf * 2.2) / (tf + 1.2 * (1 - 0.75 + 0.75 * (windowTokens.length / avgLength)));
+        }
+        const contextLines = document.lines.slice(Math.max(0, line.number - 2), Math.min(document.lines.length, line.number + 1));
+        results.push({
+          path: document.file.rel,
+          line: line.number,
+          text: collapse(line.text, 240, config.redactPatterns),
+          score: Number(score.toFixed(3)),
+          matched,
+          ...crossLine ? { crossLine: true, context: collapse(contextLines.map(item => item.text).join(' '), 320, config.redactPatterns) } : {},
+        });
+      }
+    }
     results.sort((a, b) => {
-      const score = r => (r.path === 'MEMORY.md' ? 3 : r.path.startsWith('rollout_summaries/') ? 2 : r.path.startsWith('notes/') ? 2 : 1);
-      return score(b) - score(a) || a.path.localeCompare(b.path) || a.line - b.line;
+      return b.score - a.score || pathWeight(b.path) - pathWeight(a.path) || a.path.localeCompare(b.path) || a.line - b.line;
     });
     return { query, scope, total, truncated: total > results.length || results.length > limit, results: results.slice(0, limit) };
   }
@@ -1436,6 +2035,13 @@ export function createMemoryStore(inputConfig = {}) {
         skipped += 1;
         continue;
       }
+      if (header.cwd && config.excludeWorkspaces.some(root => {
+        const resolved = path.resolve(header.cwd);
+        return resolved === root || resolved.startsWith(root + path.sep);
+      })) {
+        skipped += 1;
+        continue;
+      }
       if (scope === 'workspace' && header.cwd && path.resolve(header.cwd) !== cwd) {
         skipped += 1;
         continue;
@@ -1480,6 +2086,9 @@ export function createMemoryStore(inputConfig = {}) {
     addNote,
     importDirectory,
     search,
+    recall,
+    buildRecallBlock,
+    archiveNote,
     read,
     list,
     ingestSessions,

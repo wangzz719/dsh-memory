@@ -5,6 +5,7 @@
 
 import { createMemoryStore, digestEvents } from './memory.mjs';
 import { createMemoryEnhancer } from './llm.mjs';
+import path from 'node:path';
 
 export const name = 'dsh-memory';
 export const inject = ['tools', 'systemPrompt'];
@@ -40,11 +41,25 @@ function agentSession(ctx, exec) {
   return null;
 }
 
-function summarizeLiveSession(store, enhancer, session) {
+function eventUserText(event) {
+  const content = event?.data?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter(block => block && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n');
+}
+
+function summarizeLiveSession(store, enhancer, session, seen) {
   if (!store.config.autoSummarize) return;
   const header = session?.header;
   if (!header?.cwd) return;
   if (header.origin === 'subagent' || header.origin === 'side' || (header.delegationDepth ?? 0) > 0) return;
+  if (store.config.excludeWorkspaces.some(root => {
+    const resolved = path.resolve(header.cwd);
+    return resolved === root || resolved.startsWith(root + path.sep);
+  })) return;
   let events;
   try {
     events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : [];
@@ -53,6 +68,9 @@ function summarizeLiveSession(store, enhancer, session) {
   }
   const digest = digestEvents(header.id, header, events, store.config);
   if (digest.userRequests.length === 0) return;
+  const signature = `${events.length}:${digest.turns}:${digest.userRequests.length}:${digest.assistantOutcomes.length}`;
+  if (seen && seen.get(session) === signature) return;
+  if (seen) seen.set(session, signature);
   store.writeSessionSummary(digest);
   store.consolidate();
   enhancer.scheduleExtract(digest, session);
@@ -79,6 +97,31 @@ function createTools(store, ctx, enhancer) {
       isConcurrencySafe: () => true,
       async execute(args = {}) {
         return JSON.stringify(store.search(args), null, 2);
+      },
+    },
+    {
+      name: 'memory_recall',
+      host: 'independent',
+      description: 'Recall structured knowledge entries from configured knowledgeRoots by free-text query and/or structured signals. Returns ranked entries with matched reasons, fields, file paths, and cards.',
+      parameters: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          query: { type: 'string', description: 'Free-text description of the current task or question.' },
+          signals: {
+            anyOf: [{ type: 'object', additionalProperties: true }, { type: 'string' }],
+            description: 'Structured filters as an object or "key=value; key2=value2" string, e.g. {"domain":"example","tag":"capacity"}. Top-level extra keys are also treated as signals.',
+          },
+          filter: { type: 'object', additionalProperties: true, description: 'Optional structured filter object (alias for signals).' },
+          limit: { type: 'integer', description: 'Maximum entries to return (default maxRecallCards, max 20).' },
+          includeInactive: { type: 'boolean', description: 'Include entries with inactive statuses (default false).' },
+        },
+      },
+      output: TEXT_OUTPUT,
+      timeoutMs: 15000,
+      isConcurrencySafe: () => true,
+      async execute(args = {}) {
+        return JSON.stringify(store.recall(args), null, 2);
       },
     },
     {
@@ -143,7 +186,7 @@ function createTools(store, ctx, enhancer) {
         properties: {
           text: { type: 'string', description: 'Verbatim Markdown note to persist (max 20000 characters).' },
           title: { type: 'string', description: 'Optional short title used for the note filename.' },
-          kind: { type: 'string', enum: ['preference', 'decision', 'instruction', 'fact', 'note'], description: 'Note category; defaults to note.' },
+          kind: { type: 'string', enum: ['preference', 'decision', 'instruction', 'fact', 'note', 'correction', 'forget'], description: 'Note category; defaults to note. Use correction/forget for explicit corrections or forget requests.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Optional short tags.' },
         },
       },
@@ -158,6 +201,27 @@ function createTools(store, ctx, enhancer) {
           cwd: agentCwd(ctx, exec),
           sessionId: exec?.agent?.id,
         });
+        result.llmScheduled = enhancer.scheduleConsolidate(800, agentSession(ctx, exec));
+        return JSON.stringify(result, null, 2);
+      },
+    },
+    {
+      name: 'memory_forget',
+      host: 'independent',
+      description: 'Archive an existing explicit note under notes/ when the user explicitly asks to forget it. The archived file is moved to notes/archive/ and excluded from summary and search; audit history is preserved.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Note path relative to memory root or notes/, e.g. notes/foo.md.' },
+          reason: { type: 'string', description: 'Optional reason recorded in the archived note.' },
+        },
+      },
+      output: TEXT_OUTPUT,
+      timeoutMs: 30000,
+      async execute(args = {}, exec) {
+        const result = store.archiveNote(args);
         result.llmScheduled = enhancer.scheduleConsolidate(800, agentSession(ctx, exec));
         return JSON.stringify(result, null, 2);
       },
@@ -254,12 +318,17 @@ export function apply(ctx, config = {}) {
   store.init();
   const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
+  const recallBySession = new Map();
+  const summarizedDigests = new WeakMap();
 
   const disposeSection = ctx.systemPrompt.section({
     name: 'memory:context',
     order: ctx.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY'),
     interpolate: false,
-    text: context => store.renderPrompt(context?.session?.header?.cwd),
+    text: context => store.renderPrompt(context?.session?.header?.cwd, {
+      sessionId: context?.session?.id,
+      recallBlock: recallBySession.get(context?.session?.id)?.block,
+    }),
     retirement: 'The DSH memory instructions no longer apply.',
   });
   if (typeof disposeSection === 'function') cleanups.push(disposeSection);
@@ -269,23 +338,45 @@ export function apply(ctx, config = {}) {
     if (typeof dispose === 'function') cleanups.push(dispose);
   }
 
-  if (store.config.sessionMemory && typeof ctx.on === 'function') {
-    const disposeTurnEnd = ctx.on('session/event', (session, event) => {
-      if (event?.type !== 'turn/end') return;
-      try {
-        summarizeLiveSession(store, enhancer, session);
-      } catch (error) {
-        store.recordError(`live summary: ${error?.message || error}`);
+  if (typeof ctx.on === 'function' && (store.config.sessionMemory || (store.config.recallEnabled && store.config.knowledgeRoots.length > 0))) {
+    const disposeSessionEvent = ctx.on('session/event', (session, event) => {
+      if (event?.type === 'user/message') {
+        if (!store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return;
+        const kind = event.data?.source?.kind;
+        if (kind && kind !== 'user') return;
+        const text = eventUserText(event);
+        if (!text.trim()) return;
+        try {
+          const { block } = store.buildRecallBlock({ query: text.slice(0, 4000), limit: store.config.maxRecallCards });
+          const sessionId = session?.header?.id;
+          if (sessionId && block) recallBySession.set(sessionId, { block, at: Date.now() });
+          else if (sessionId) recallBySession.delete(sessionId);
+        } catch (error) {
+          store.recordError(`recall: ${error?.message || error}`);
+        }
+        return;
       }
+      if (event?.type !== 'turn/end') return;
+      if (store.config.sessionMemory) {
+        try {
+          summarizeLiveSession(store, enhancer, session, summarizedDigests);
+        } catch (error) {
+          store.recordError(`live summary: ${error?.message || error}`);
+        }
+      }
+      if (session?.header?.id) recallBySession.delete(session.header.id);
     });
-    if (typeof disposeTurnEnd === 'function') cleanups.push(disposeTurnEnd);
+    if (typeof disposeSessionEvent === 'function') cleanups.push(disposeSessionEvent);
 
     const disposeDisposed = ctx.on('session/disposed', (session) => {
-      try {
-        summarizeLiveSession(store, enhancer, session);
-      } catch (error) {
-        store.recordError(`disposed summary: ${error?.message || error}`);
+      if (store.config.sessionMemory) {
+        try {
+          summarizeLiveSession(store, enhancer, session, summarizedDigests);
+        } catch (error) {
+          store.recordError(`disposed summary: ${error?.message || error}`);
+        }
       }
+      if (session?.header?.id) recallBySession.delete(session.header.id);
     });
     if (typeof disposeDisposed === 'function') cleanups.push(disposeDisposed);
   }

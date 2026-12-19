@@ -197,8 +197,8 @@ test('importDirectory copies selected snapshot files and exposes them to search 
   fs.mkdirSync(path.join(source, 'extensions/ad_hoc/notes'), { recursive: true });
   fs.mkdirSync(path.join(source, 'skills/demo-skill'), { recursive: true });
   fs.mkdirSync(path.join(source, '.git'), { recursive: true });
-  fs.writeFileSync(path.join(source, 'memory_summary.md'), '# Trae summary\n- imported preference marker\n');
-  fs.writeFileSync(path.join(source, 'MEMORY.md'), '# Trae registry\n- imported reusable marker\n');
+  fs.writeFileSync(path.join(source, 'memory_summary.md'), '# External summary\n- imported preference marker\n');
+  fs.writeFileSync(path.join(source, 'MEMORY.md'), '# External registry\n- imported reusable marker\n');
   fs.writeFileSync(path.join(source, 'rollout_summaries/session.md'), '# Session recap should not sync\n');
   fs.writeFileSync(path.join(source, 'extensions/ad_hoc/notes/note.md'), '# Note\n- imported note marker\n');
   fs.writeFileSync(path.join(source, 'skills/demo-skill/SKILL.md'), '# Demo skill\n');
@@ -206,16 +206,16 @@ test('importDirectory copies selected snapshot files and exposes them to search 
   const store = createMemoryStore({ rootPath: path.join(root, 'memory') });
   store.init();
   const manifest = store.importDirectory({
-    name: 'traecli',
+    name: 'external',
     source,
     include: ['memory_summary.md', 'MEMORY.md', 'extensions/ad_hoc', 'skills'],
   });
-  assert.equal(manifest.name, 'traecli');
+  assert.equal(manifest.name, 'external');
   assert.equal(manifest.counts.notes, 1);
   assert.equal(manifest.counts.rolloutSummaries, 0);
   assert.equal(manifest.counts.skills, 1);
   assert.ok(manifest.checksums['memory_summary.md']);
-  const dest = path.join(root, 'memory', 'imports', 'traecli');
+  const dest = path.join(root, 'memory', 'imports', 'external');
   assert.ok(fs.existsSync(path.join(dest, 'manifest.json')));
   assert.ok(fs.existsSync(path.join(dest, 'memory_summary.md')));
   assert.ok(fs.existsSync(path.join(dest, 'extensions/ad_hoc/notes/note.md')));
@@ -223,10 +223,10 @@ test('importDirectory copies selected snapshot files and exposes them to search 
   assert.equal(fs.existsSync(path.join(dest, 'rollout_summaries')), false);
   assert.equal(fs.existsSync(path.join(dest, '.git')), false);
   const search = store.search({ query: 'imported reusable marker', scope: 'imports' });
-  assert.ok(search.results.some(hit => hit.path === 'imports/traecli/MEMORY.md'));
+  assert.ok(search.results.some(hit => hit.path === 'imports/external/MEMORY.md'));
   const summary = fs.readFileSync(path.join(root, 'memory', 'memory_summary.md'), 'utf8');
   assert.match(summary, /## Imported Memory/);
-  assert.match(summary, /traecli/);
+  assert.match(summary, /external/);
   const registry = fs.readFileSync(path.join(root, 'memory', 'MEMORY.md'), 'utf8');
   assert.match(registry, /## Imports/);
   const input = store.consolidationInput();
