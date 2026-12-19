@@ -114,6 +114,7 @@ function createTools(store, ctx, enhancer) {
           },
           filter: { type: 'object', additionalProperties: true, description: 'Optional structured filter object (alias for signals).' },
           limit: { type: 'integer', description: 'Maximum entries to return (default maxRecallCards, max 20).' },
+          minScore: { type: 'number', description: 'Minimum match score; defaults to the plugin minScore (1.0). Use 0 to disable filtering.' },
           includeInactive: { type: 'boolean', description: 'Include entries with inactive statuses (default false).' },
         },
       },

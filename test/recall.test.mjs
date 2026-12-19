@@ -191,6 +191,85 @@ test('runtime memory context is frozen per session and proactive recall is opt-i
   }
 });
 
+test('knowledgeExclude skips default index/log/schema/original/archive files', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(path.join(knowledge, 'schema'), { recursive: true });
+  fs.mkdirSync(path.join(knowledge, 'archives'), { recursive: true });
+  const entry = (id, title, body = '') => `---\nid: ${id}\n---\n# ${title}\n\n${body}\n`;
+  fs.writeFileSync(path.join(knowledge, 'real.md'), entry('real', 'needle real', 'real content'));
+  fs.writeFileSync(path.join(knowledge, 'log.md'), entry('log', 'needle log', 'log content'));
+  fs.writeFileSync(path.join(knowledge, 'index.md'), entry('index', 'needle index', 'index content'));
+  fs.writeFileSync(path.join(knowledge, 'schema/field.md'), entry('schema', 'needle schema', 'schema content'));
+  fs.writeFileSync(path.join(knowledge, 'raw-original.md'), entry('original', 'needle original', 'original content'));
+  fs.writeFileSync(path.join(knowledge, 'archives/old.md'), entry('archive', 'needle archive', 'archive content'));
+
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  assert.equal(store.status().knowledge.files, 1);
+  assert.deepEqual(store.recall({ query: 'needle' }).results.map(item => item.id), ['real']);
+
+  const custom = createMemoryStore({
+    rootPath: path.join(root, 'memory-custom'),
+    knowledgeRoots: [knowledge],
+    knowledgeExclude: ['extra.md'],
+  });
+  custom.init();
+  assert.equal(custom.status().knowledge.files, 6);
+  assert.ok(custom.recall({ query: 'needle' }).results.some(item => item.id === 'log'));
+});
+
+test('knowledge cards skip metadata fields and prioritize summary/match/signals/checks', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  fs.writeFileSync(path.join(knowledge, 'entry.md'), `---
+id: entry-1
+type: source
+source_sha256: abcdef123456
+evidence_status: original-checked
+created: 2026-12-01
+updated: 2026-12-02
+---
+# needle guide
+
+## Summary
+
+Useful summary text.
+
+## Details
+
+- **match**：match text
+- **signals**：key=needle
+- **earlier_checks**：check this first
+`);
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  const result = store.recall({ query: 'needle' });
+  assert.equal(result.results.length, 1);
+  const card = result.results[0].card;
+  assert.match(card, /summary: Useful summary text/);
+  assert.match(card, /匹配|match/);
+  assert.match(card, /信号|signals/);
+  assert.match(card, /更早检查|earlier_checks/);
+  assert.doesNotMatch(card, /abcdef123456/);
+  assert.doesNotMatch(card, /source_sha256|evidence_status|created:/);
+  assert.ok(card.indexOf('summary:') < card.indexOf('match:'));
+});
+
+test('minScore filters weak text-only matches and can be overridden', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  fs.writeFileSync(path.join(knowledge, 'strong.md'), `---\nid: strong\n---\n# needle strong\n\nbody\n`);
+  fs.writeFileSync(path.join(knowledge, 'weak.md'), `---\nid: weak\n---\n# weak\n\nneedle\n`);
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  assert.deepEqual(store.recall({ query: 'needle' }).results.map(item => item.id), ['strong']);
+  const all = store.recall({ query: 'needle', minScore: 0 });
+  assert.ok(all.results.some(item => item.id === 'weak'));
+});
+
 test('search uses BM25 scoring, Chinese aliases, and an in-memory cache', () => {
   const root = tempRoot();
   const store = createMemoryStore({ rootPath: root });

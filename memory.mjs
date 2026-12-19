@@ -33,6 +33,52 @@ const SUMMARY_SECTION_LIMITS = Object.freeze({
   sessionInsights: 10,
 });
 
+const KNOWLEDGE_WALK_SKIP = new Set(['.git', '.DS_Store', '.tmp', 'node_modules']);
+const DEFAULT_KNOWLEDGE_EXCLUDE = Object.freeze([
+  'log.md',
+  'index.md',
+  'schema/**',
+  '*-original.md',
+  'archives/**',
+  'log/**',
+]);
+const DEFAULT_CARD_EXCLUDE_FIELDS = Object.freeze([
+  'id',
+  'title',
+  'status',
+  'state',
+  '状态',
+  'type',
+  'source_*',
+  'evidence_*',
+  'created',
+  'updated',
+  'sources',
+  'document_id',
+  'citation_checked',
+  'root_cause_status',
+]);
+const DEFAULT_CARD_FIELD_PRIORITY = Object.freeze([
+  'summary',
+  '摘要',
+  'description',
+  'match',
+  '匹配',
+  'signals',
+  '信号',
+  'earlier_checks',
+  '更早检查',
+  'mechanism',
+  '机制',
+  'branches',
+  '分支',
+  'stop',
+  '停止/反例',
+  'key_points',
+  'key points',
+  'notes',
+]);
+
 const DEFAULT_REDACT_PATTERNS = [
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
@@ -86,6 +132,13 @@ export function resolveMemoryConfig(input = {}) {
     const items = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
     return Object.freeze(items.map(item => String(item)).filter(item => item.length > 0));
   };
+  const nonNegativeNumber = (value, fallback, name) => {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10000) {
+      throw new TypeError(`${name} must be a finite number between 0 and 10000`);
+    }
+    return value;
+  };
   return Object.freeze({
     rootPath,
     sessionsRoot,
@@ -116,6 +169,10 @@ export function resolveMemoryConfig(input = {}) {
     maxRecallCards: positiveInt(raw.maxRecallCards, 3, 1, 10, 'maxRecallCards'),
     recallMaxChars: positiveInt(raw.recallMaxChars, 2200, 400, 20000, 'recallMaxChars'),
     proactiveRecall: raw.proactiveRecall === true,
+    minScore: nonNegativeNumber(raw.minScore, 1, 'minScore'),
+    knowledgeExclude: stringList(raw.knowledgeExclude ?? DEFAULT_KNOWLEDGE_EXCLUDE),
+    cardExcludeFields: stringList(raw.cardExcludeFields ?? DEFAULT_CARD_EXCLUDE_FIELDS),
+    cardFieldPriority: stringList(raw.cardFieldPriority ?? DEFAULT_CARD_FIELD_PRIORITY),
     redactPatterns: stringList(raw.redactPatterns),
     excludeWorkspaces: pathList(raw.excludeWorkspaces),
     inactiveStatuses: stringList(raw.inactiveStatuses ?? ['retired', 'archived', 'deprecated', 'obsolete', '失效', '已归档', '废弃']),
@@ -402,6 +459,52 @@ function dedupeStrings(items) {
   return output;
 }
 
+function globToRegExp(pattern) {
+  const normalized = String(pattern ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  let regex = '^';
+  for (let index = 0; index < normalized.length; index += 1) {
+    const char = normalized[index];
+    if (char === '*') {
+      if (normalized[index + 1] === '*') {
+        regex += '.*';
+        index += 1;
+        if (normalized[index + 1] === '/') index += 1;
+      } else {
+        regex += '[^/]*';
+      }
+    } else if (char === '?') {
+      regex += '[^/]';
+    } else {
+      regex += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`${regex}$`, 'i');
+}
+
+function compilePatternList(patterns) {
+  return (patterns || []).map(pattern => {
+    const normalized = String(pattern ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+    return {
+      pattern: normalized,
+      regex: globToRegExp(normalized),
+      basenameOnly: !normalized.includes('/'),
+    };
+  });
+}
+
+function matchesPattern(value, compiled) {
+  const normalized = String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const basename = path.posix.basename(normalized);
+  for (const item of compiled) {
+    if (item.basenameOnly) {
+      if (item.regex.test(basename) || item.regex.test(normalized)) return true;
+    } else if (item.regex.test(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function tokenizeSearchText(text) {
   const lower = String(text ?? '').toLowerCase();
   const tokens = [];
@@ -497,7 +600,9 @@ function entryStatus(fields) {
     ...(fields.state || []),
     ...(fields['状态'] || []),
   ];
-  return values.join(' ').trim().toLowerCase();
+  const raw = values.join(' ').trim().toLowerCase();
+  if (!raw) return '';
+  return raw.split(/[;；,，。\n]/)[0].trim() || raw;
 }
 
 function isInactiveStatus(status, config) {
@@ -506,17 +611,20 @@ function isInactiveStatus(status, config) {
   return list.some(item => status.includes(String(item).toLowerCase()));
 }
 
-function scanKnowledge(roots) {
+function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
   const entries = [];
   const files = [];
+  const excludeMatchers = compilePatternList(excludePatterns);
   for (const root of roots) {
     if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
     const markdownFiles = walkFiles(root, (_file, name) => name.endsWith('.md'), {
       maxDepth: 8,
       maxFiles: MAX_KNOWLEDGE_FILES,
-      skip: new Set(['.git', '.DS_Store', 'archives', 'log', '.tmp']),
+      skip: KNOWLEDGE_WALK_SKIP,
     });
     for (const file of markdownFiles) {
+      const relative = path.relative(root, file).split(path.sep).join('/');
+      if (matchesPattern(relative, excludeMatchers)) continue;
       let stat;
       try {
         stat = fs.statSync(file);
@@ -579,7 +687,7 @@ function scanKnowledge(roots) {
           title: section.title,
           status,
           fields: section.fields,
-          excerpt: collapse(section.section, 420),
+          excerpt: Object.keys(section.fields).length > 0 ? '' : collapse(section.section, 420),
           file,
           line: section.line,
           text: `${section.title}\n${section.section}`.toLowerCase(),
@@ -635,7 +743,7 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
         const normalized = String(candidate).toLowerCase();
         return normalized === lowered || normalized.includes(lowered);
       })) {
-        score += 4;
+        score += 5;
         matched.push(`${key}=${value}`);
       }
     }
@@ -647,7 +755,7 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
     }
     if (tokenHits) {
       const lengthFactor = Math.sqrt(Math.max(1, entry.text.length / 2000));
-      score += Math.min(8, tokenHits * 0.5) / lengthFactor;
+      score += Math.min(4, tokenHits * 0.5) / lengthFactor;
       matched.push(`text=${tokenHits}`);
     }
     const titleLower = `${entry.id} ${entry.title}`.toLowerCase();
@@ -660,16 +768,36 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
   return { score, matched: dedupeStrings(matched) };
 }
 
-function renderKnowledgeCard(entry) {
+function renderKnowledgeCard(entry, config = resolveMemoryConfig()) {
   const lines = [`### ${entry.id}${entry.title && entry.title !== entry.id ? ` — ${entry.title}` : ''}${entry.status ? ` [${entry.status}]` : ''}`, ''];
-  const skip = new Set(['id', 'title', 'status', 'state', '状态']);
+  const excluded = compilePatternList(config.cardExcludeFields.map(key => String(key).trim().toLowerCase()));
+  const priority = new Map(config.cardFieldPriority.map((key, index) => [normalizeFieldKey(key), index]));
+  const matchedKeys = new Set();
+  for (const item of entry.matched || []) {
+    if (item.startsWith('text=') || item.startsWith('title=')) continue;
+    const index = item.indexOf('=');
+    if (index <= 0) continue;
+    const key = normalizeFieldKey(item.slice(0, index));
+    matchedKeys.add(key);
+    if (key.endsWith('s')) matchedKeys.add(key.slice(0, -1));
+    else matchedKeys.add(`${key}s`);
+  }
+  const fieldEntries = Object.entries(entry.fields)
+    .filter(([key, values]) => values.length > 0 && !matchesPattern(normalizeFieldKey(key), excluded));
+  const rank = ([key]) => {
+    const normalized = normalizeFieldKey(key);
+    if (matchedKeys.has(normalized)) return 0;
+    if (priority.has(normalized)) return 1 + priority.get(normalized);
+    return 1000;
+  };
+  fieldEntries.sort((left, right) => rank(left) - rank(right));
+  if (entry.excerpt) lines.push(`- summary: ${entry.excerpt}`);
   let shown = 0;
-  for (const [key, values] of Object.entries(entry.fields)) {
-    if (skip.has(key) || values.length === 0 || shown >= 12) continue;
+  for (const [key, values] of fieldEntries) {
+    if (shown >= 12) break;
     lines.push(`- ${key}: ${collapse(values.join(', '), 300)}`);
     shown += 1;
   }
-  if (entry.excerpt) lines.push(`- excerpt: ${entry.excerpt}`);
   lines.push(`- file: ${entry.file}${entry.line > 1 ? `:${entry.line}` : ''}`);
   return lines.join('\n');
 }
@@ -686,12 +814,15 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
     || input.include_inactive === true
     || input.includeRetired === true
     || input.include_retired === true;
+  const minScore = typeof input.minScore === 'number' && Number.isFinite(input.minScore) && input.minScore >= 0
+    ? input.minScore
+    : config.minScore;
   const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 20) : config.maxRecallCards;
   const results = [];
   for (const entry of knowledge.entries) {
     if (!includeInactive && isInactiveStatus(entry.status, config)) continue;
     const { score, matched } = scoreKnowledgeEntry(entry, querySignals, queryTokens);
-    if (score > 0) results.push({ ...entry, score, matched });
+    if (score > 0 && score >= minScore) results.push({ ...entry, score, matched });
   }
   results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
   const top = results.slice(0, limit);
@@ -708,7 +839,7 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
       fields: entry.fields,
       file: entry.file,
       line: entry.line,
-      card: renderKnowledgeCard(entry),
+      card: renderKnowledgeCard(entry, config),
     })),
     total: results.length,
     filesScanned: knowledge.files.length,
@@ -1414,9 +1545,11 @@ export function createMemoryStore(inputConfig = {}) {
       sessionMemory: config.sessionMemory,
       maxSummaryChars: config.maxSummaryChars,
       knowledgeRoots: [...config.knowledgeRoots],
+      knowledgeExclude: [...config.knowledgeExclude],
       recallEnabled: config.recallEnabled,
       proactiveRecall: config.proactiveRecall,
       maxRecallCards: config.maxRecallCards,
+      minScore: config.minScore,
       knowledge: {
         entries: knowledge.entries.length,
         files: knowledge.files.length,
@@ -1630,12 +1763,13 @@ export function createMemoryStore(inputConfig = {}) {
   function getKnowledgeIndex() {
     const roots = config.knowledgeRoots;
     if (!roots.length) return { entries: [], files: [] };
-    const signature = roots.map(root => {
+    const excludeSignature = config.knowledgeExclude.join('|');
+    const signature = `${excludeSignature}::${roots.map(root => {
       if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return `${root}:missing`;
       const files = walkFiles(root, (_file, name) => name.endsWith('.md'), {
         maxDepth: 8,
         maxFiles: MAX_KNOWLEDGE_FILES,
-        skip: new Set(['.git', '.DS_Store', 'archives', 'log', '.tmp']),
+        skip: KNOWLEDGE_WALK_SKIP,
       });
       return `${root}:${files.map(file => {
         try {
@@ -1645,9 +1779,9 @@ export function createMemoryStore(inputConfig = {}) {
           return `${file}:gone`;
         }
       }).join('|')}`;
-    }).join('||');
+    }).join('||')}`;
     if (knowledgeCache.signature !== signature) {
-      knowledgeCache = { signature, data: scanKnowledge(roots) };
+      knowledgeCache = { signature, data: scanKnowledge(roots, config.knowledgeExclude) };
     }
     return knowledgeCache.data;
   }
