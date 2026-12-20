@@ -170,6 +170,7 @@ test('plugin sources contain no network client call sites', () => {
   const files = [
     'index.js',
     'memory.mjs',
+    'session-state.mjs',
     'llm.mjs',
     'host-runtime.js',
     ...fs.readdirSync(path.join(repoRoot, 'scripts')).filter(name => name.endsWith('.mjs')).map(name => `scripts/${name}`),

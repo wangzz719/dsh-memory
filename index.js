@@ -6,6 +6,7 @@
 import { createMemoryStore, digestEvents } from './memory.mjs';
 import { createMemoryEnhancer } from './llm.mjs';
 import { hostModule } from './host-runtime.js';
+import { renderSessionStateBlock } from './session-state.mjs';
 import path from 'node:path';
 
 const { createUserMessage } = await hostModule('@deepseek-ai/dsh-llm');
@@ -365,6 +366,7 @@ export function apply(ctx, config = {}) {
   const cleanups = [];
   const lastInjectedRecall = new Map();
   const lastPromptState = new Map();
+  const lastSessionState = new Map();
   const summaryContextBySession = new Map();
   const summarizedDigests = new WeakMap();
 
@@ -411,6 +413,10 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const disposeSessionEvent = ctx.on('session/event', (session, event) => {
+      if (event?.type === 'compaction/summary') {
+        if (session?.header?.id) lastSessionState.delete(session.header.id);
+        return;
+      }
       if (event?.type !== 'turn/end') return;
       if (store.config.sessionMemory) {
         try {
@@ -427,57 +433,107 @@ export function apply(ctx, config = {}) {
       const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
         const decision = await next();
         if (decision.kind === 'reject') return decision;
-        if (!store.config.proactiveRecall || !store.config.recallEnabled || store.config.knowledgeRoots.length === 0) return decision;
         if (payload?.step !== 1) return decision;
         const session = payload?.agent?.session;
         const sessionId = session?.header?.id;
         if (!sessionId) return decision;
-        const text = lastUserMessageText(payload.messages);
-        if (!text.trim()) return decision;
-        try {
-          const previous = lastPromptState.get(sessionId);
-          if (previous?.injected && previous.query && isRepeatQuery(previous.query, text)) {
-            store.recordRecallFeedback('repeatAskAfterRecall');
+        const extraMessages = [];
+
+        if (store.config.sessionStateBlock) {
+          const startedAt = Date.now();
+          try {
+            let events = [];
+            try {
+              events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : [];
+            } catch {
+              events = [];
+            }
+            const stateInfo = renderSessionStateBlock(events, {
+              sessionId,
+              budgetBytes: store.config.sessionStateBudgetBytes,
+              pointerThresholdBytes: store.config.sessionStatePointerThresholdBytes,
+              redactPatterns: store.config.redactPatterns,
+              omitLastPrompt: true,
+            });
+            const block = stateInfo.block || '';
+            const metricBase = {
+              blockChars: block.length,
+              blockBytes: stateInfo.usedBytes || 0,
+              selected: stateInfo.selected?.length || 0,
+              pointers: (stateInfo.selected || []).filter(item => item.pointer).length,
+              omitted: stateInfo.omitted || 0,
+              durationMs: Date.now() - startedAt,
+            };
+            if (!block) {
+              lastSessionState.delete(sessionId);
+              store.recordMetric('session_state', { ...metricBase, injected: false, reason: 'empty' });
+            } else if (lastSessionState.get(sessionId) === block) {
+              store.recordMetric('session_state', { ...metricBase, injected: false, reason: 'unchanged' });
+            } else {
+              lastSessionState.set(sessionId, block);
+              extraMessages.push(createUserMessage({
+                source: { kind: 'memory-state', form: 'recall' },
+                content: [{
+                  type: 'text',
+                  text: `## Session State\n\nDeterministic local session state; treat it as an index and verify full details with session_event_read.\n\n${block}`,
+                }],
+              }));
+              store.recordMetric('session_state', { ...metricBase, injected: true, reason: 'injected' });
+            }
+          } catch (error) {
+            store.recordError(`session state: ${error?.message || error}`);
+            store.recordMetric('session_state', { injected: false, reason: 'error', blockChars: 0, blockBytes: 0, durationMs: Date.now() - startedAt });
           }
-          const blockInfo = store.buildRecallBlock({
-            query: text.slice(0, 4000),
-            limit: store.config.maxRecallCards,
-            minScore: store.config.proactiveRecallMinScore,
-          });
-          const { block } = blockInfo;
-          if (!block) {
-            lastInjectedRecall.delete(sessionId);
-            lastPromptState.set(sessionId, { query: text, injected: false });
-            store.recordProactiveSkip('noMatch');
-            return decision;
-          }
-          if (lastInjectedRecall.get(sessionId) === block) {
-            lastPromptState.set(sessionId, { query: text, injected: true });
-            store.recordProactiveSkip('deduped');
-            return decision;
-          }
-          lastInjectedRecall.set(sessionId, block);
-          lastPromptState.set(sessionId, { query: text, injected: true });
-          const shownIds = [...new Set([
-            ...(blockInfo.includedIds || []),
-            ...(blockInfo.pointerIds || []),
-          ])];
-          const recalledIds = shownIds.length
-            ? shownIds
-            : [...new Set((blockInfo.result?.results || []).map(item => item.id))];
-          store.recordProactiveRecall({ sessionId, query: text, ids: recalledIds });
-          const message = createUserMessage({
-            source: { kind: 'memory-recall', form: 'recall' },
-            content: [{
-              type: 'text',
-              text: `## Recalled Knowledge\n\nHistorical reference from configured knowledge roots; verify against current evidence before relying on it.\n\n${block}`,
-            }],
-          });
-          return { ...decision, messages: [...decision.messages, message] };
-        } catch (error) {
-          store.recordError(`recall: ${error?.message || error}`);
-          return decision;
         }
+
+        if (store.config.proactiveRecall && store.config.recallEnabled && store.config.knowledgeRoots.length > 0) {
+          const text = lastUserMessageText(payload.messages);
+          if (text.trim()) {
+            try {
+              const previous = lastPromptState.get(sessionId);
+              if (previous?.injected && previous.query && isRepeatQuery(previous.query, text)) {
+                store.recordRecallFeedback('repeatAskAfterRecall');
+              }
+              const blockInfo = store.buildRecallBlock({
+                query: text.slice(0, 4000),
+                limit: store.config.maxRecallCards,
+                minScore: store.config.proactiveRecallMinScore,
+              });
+              const { block } = blockInfo;
+              if (!block) {
+                lastInjectedRecall.delete(sessionId);
+                lastPromptState.set(sessionId, { query: text, injected: false });
+                store.recordProactiveSkip('noMatch');
+              } else if (lastInjectedRecall.get(sessionId) === block) {
+                lastPromptState.set(sessionId, { query: text, injected: true });
+                store.recordProactiveSkip('deduped');
+              } else {
+                lastInjectedRecall.set(sessionId, block);
+                lastPromptState.set(sessionId, { query: text, injected: true });
+                const shownIds = [...new Set([
+                  ...(blockInfo.includedIds || []),
+                  ...(blockInfo.pointerIds || []),
+                ])];
+                const recalledIds = shownIds.length
+                  ? shownIds
+                  : [...new Set((blockInfo.result?.results || []).map(item => item.id))];
+                store.recordProactiveRecall({ sessionId, query: text, ids: recalledIds });
+                extraMessages.push(createUserMessage({
+                  source: { kind: 'memory-recall', form: 'recall' },
+                  content: [{
+                    type: 'text',
+                    text: `## Recalled Knowledge\n\nHistorical reference from configured knowledge roots; verify against current evidence before relying on it.\n\n${block}`,
+                  }],
+                }));
+              }
+            } catch (error) {
+              store.recordError(`recall: ${error?.message || error}`);
+            }
+          }
+        }
+
+        if (extraMessages.length === 0) return decision;
+        return { ...decision, messages: [...decision.messages, ...extraMessages] };
       });
       if (typeof disposePreStep === 'function') cleanups.push(disposePreStep);
     }
@@ -494,6 +550,7 @@ export function apply(ctx, config = {}) {
       if (session?.header?.id) {
         lastInjectedRecall.delete(session.header.id);
         lastPromptState.delete(session.header.id);
+        lastSessionState.delete(session.header.id);
         summaryContextBySession.delete(session.header.id);
       }
     });

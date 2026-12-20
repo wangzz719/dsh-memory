@@ -160,6 +160,9 @@ export function resolveMemoryConfig(input = {}) {
     syncMemoryScript: typeof raw.syncMemoryScript === 'string' ? raw.syncMemoryScript.trim() : '',
     metricsEnabled: raw.metricsEnabled !== false,
     metricsMaxBytes: positiveInt(raw.metricsMaxBytes, 5 * 1024 * 1024, 64 * 1024, 100 * 1024 * 1024, 'metricsMaxBytes'),
+    sessionStateBlock: raw.sessionStateBlock === true,
+    sessionStateBudgetBytes: positiveInt(raw.sessionStateBudgetBytes, 2048, 256, 20000, 'sessionStateBudgetBytes'),
+    sessionStatePointerThresholdBytes: positiveInt(raw.sessionStatePointerThresholdBytes, 640, 128, 20000, 'sessionStatePointerThresholdBytes'),
     extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
     extractModel: typeof raw.extractModel === 'string' ? raw.extractModel.trim() : '',
     consolidationProvider: typeof raw.consolidationProvider === 'string' ? raw.consolidationProvider.trim() : '',
@@ -537,6 +540,43 @@ function tokenizeSearchText(text) {
   return tokens;
 }
 
+function normalizeIdentifier(value) {
+  return String(value ?? '').toLowerCase().replace(/[-/.:]+/g, '_');
+}
+
+function trigramSet(value) {
+  const text = normalizeIdentifier(value);
+  const grams = new Set();
+  for (let index = 0; index + 3 <= text.length; index += 1) grams.add(text.slice(index, index + 3));
+  return grams;
+}
+
+function trigramSimilarity(left, right) {
+  const leftText = normalizeIdentifier(left);
+  const rightText = normalizeIdentifier(right);
+  if (leftText.length < 4 || rightText.length < 4) return 0;
+  if (Math.min(leftText.length, rightText.length) / Math.max(leftText.length, rightText.length) < 0.6) return 0;
+  const leftGrams = trigramSet(left);
+  const rightGrams = trigramSet(right);
+  if (leftGrams.size === 0 || rightGrams.size === 0) return 0;
+  let overlap = 0;
+  for (const gram of leftGrams) {
+    if (rightGrams.has(gram)) overlap += 1;
+  }
+  return overlap / Math.min(leftGrams.size, rightGrams.size);
+}
+
+function makeSearchHaystack(text) {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = tokenizeSearchText(text);
+  return {
+    lower,
+    normalized: normalizeIdentifier(lower),
+    tokens,
+    tokenSet: new Set(tokens),
+  };
+}
+
 const RECALL_RESERVED_KEYS = new Set([
   'id',
   'query',
@@ -631,6 +671,63 @@ function isInactiveStatus(status, config) {
   return list.some(item => status.includes(String(item).toLowerCase()));
 }
 
+function splitKnowledgeChunks(body, bodyStartLine, baseTitle) {
+  const lines = String(body ?? '').split(/\r?\n/);
+  const chunks = [];
+  const stack = [{ level: 1, title: baseTitle }];
+  let current = { path: baseTitle, line: bodyStartLine, lines: [] };
+  const flush = endLine => {
+    const content = current.lines.join('\n').trim();
+    if (!content) return;
+    chunks.push({
+      path: current.path,
+      line: current.line,
+      endLine,
+      text: `${current.path}\n${content}`.toLowerCase(),
+    });
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const headingMatch = /^(#{2,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (!headingMatch) {
+      current.lines.push(line);
+      continue;
+    }
+    flush(bodyStartLine + index - 1);
+    const level = headingMatch[1].length;
+    const title = headingMatch[2].trim();
+    while (stack.length > 0 && stack[stack.length - 1].level >= level) stack.pop();
+    stack.push({ level, title });
+    const headingPath = stack.map(item => item.title).filter(Boolean).join(' > ');
+    current = { path: headingPath, line: bodyStartLine + index, lines: [] };
+  }
+  flush(bodyStartLine + lines.length - 1);
+  if (chunks.length === 0) {
+    const content = String(body ?? '').trim();
+    if (content) {
+      chunks.push({
+        path: baseTitle,
+        line: bodyStartLine,
+        endLine: bodyStartLine + lines.length - 1,
+        text: `${baseTitle}\n${content}`.toLowerCase(),
+      });
+    }
+  }
+  return chunks;
+}
+
+function extractIdentifiers(text, fields) {
+  const identifiers = new Set();
+  const add = value => {
+    for (const token of String(value ?? '').toLowerCase().match(/[a-z0-9][a-z0-9_./:-]{2,}/g) || []) identifiers.add(token);
+  };
+  add(text);
+  for (const values of Object.values(fields || {})) {
+    for (const value of values) add(value);
+  }
+  return [...identifiers].slice(0, 500);
+}
+
 function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
   const entries = [];
   const files = [];
@@ -696,6 +793,7 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
           || markdownSection(body, '摘要')
           || body.split(/\r?\n\s*\r?\n/).find(part => part.trim() && !part.trim().startsWith('#'))
           || '';
+        const chunks = splitKnowledgeChunks(body, bodyStartLine, heading);
         entries.push({
           id: explicitId || base,
           title: heading,
@@ -707,11 +805,14 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
           line: headingLine,
           endLine: totalLines,
           text: `${heading}\n${body}`.toLowerCase(),
+          chunks,
+          identifiers: extractIdentifiers(`${heading}\n${body}`, fields),
         });
         continue;
       }
       for (const section of structuredSections) {
         const status = entryStatus(section.fields);
+        const sectionText = `${section.title}\n${section.section}`.toLowerCase();
         entries.push({
           id: section.title,
           title: section.title,
@@ -722,7 +823,14 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
           file,
           line: section.line,
           endLine: section.endLine,
-          text: `${section.title}\n${section.section}`.toLowerCase(),
+          text: sectionText,
+          chunks: [{
+            path: section.title,
+            line: section.line,
+            endLine: section.endLine,
+            text: sectionText,
+          }],
+          identifiers: extractIdentifiers(sectionText, section.fields),
         });
       }
     }
@@ -758,7 +866,8 @@ function extractQuerySignals(input = {}) {
 }
 
 function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
-  let score = 0;
+  let structuredScore = 0;
+  let textScore = 0;
   const matched = [];
   for (const [key, values] of Object.entries(querySignals)) {
     const candidateKeys = new Set([key]);
@@ -775,19 +884,34 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
         const normalized = String(candidate).toLowerCase();
         return normalized === lowered || normalized.includes(lowered);
       })) {
-        score += 5;
+        structuredScore += 5;
         matched.push(`${key}=${value}`);
       }
     }
   }
+  let bestChunk = null;
   if (queryTokens.length) {
     let tokenHits = 0;
     for (const token of queryTokens) {
       if (entry.text.includes(token)) tokenHits += 1;
     }
+    let bestChunkScore = -1;
+    for (const chunk of entry.chunks || []) {
+      let chunkScore = 0;
+      for (const token of queryTokens) {
+        if (chunk.text.includes(token)) {
+          chunkScore += 1;
+          if (chunk.path.toLowerCase().includes(token)) chunkScore += 0.5;
+        }
+      }
+      if (chunkScore > bestChunkScore) {
+        bestChunkScore = chunkScore;
+        bestChunk = chunk;
+      }
+    }
     if (tokenHits) {
-      const lengthFactor = Math.sqrt(Math.max(1, entry.text.length / 2000));
-      score += Math.min(4, tokenHits * 0.5) / lengthFactor;
+      const lengthFactor = Math.sqrt(Math.max(1, (bestChunk?.text.length || entry.text.length) / 2000));
+      textScore += Math.min(4, tokenHits * 0.5) / lengthFactor;
       matched.push(`text=${tokenHits}`);
     }
     let fieldExact = 0;
@@ -803,17 +927,42 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
       }
     }
     if (fieldExact || fieldPartial) {
-      score += Math.min(4, fieldExact * 0.75 + fieldPartial * 0.2);
+      structuredScore += Math.min(4, fieldExact * 0.75 + fieldPartial * 0.2);
       matched.push(`fields=${Math.min(fieldExact + fieldPartial, 9)}`);
+    }
+    let identifierHits = 0;
+    for (const token of queryTokens) {
+      if (token.length < 4) continue;
+      const identifierLike = /[^a-z0-9]/.test(token);
+      if (entry.text.includes(token) && !identifierLike) continue;
+      const normalizedToken = normalizeIdentifier(token);
+      const hit = (entry.identifiers || []).some(identifier => {
+        return normalizeIdentifier(identifier).includes(normalizedToken)
+          || trigramSimilarity(identifier, token) >= 0.7;
+      });
+      if (hit) identifierHits += 1;
+    }
+    if (identifierHits) {
+      structuredScore += Math.min(3, identifierHits);
+      matched.push(`identifier=${Math.min(identifierHits, 9)}`);
     }
     const titleLower = `${entry.id} ${entry.title}`.toLowerCase();
     const titleHits = queryTokens.filter(token => titleLower.includes(token)).length;
     if (titleHits) {
-      score += Math.min(6, titleHits * 1.5);
+      textScore += Math.min(6, titleHits * 1.5);
       matched.push(`title=${titleHits}`);
     }
   }
-  return { score, matched: dedupeStrings(matched) };
+  const rootTitles = new Set([entry.title, entry.heading].filter(Boolean));
+  return {
+    score: structuredScore + textScore,
+    structuredScore,
+    textScore,
+    matched: dedupeStrings(matched),
+    chunk: bestChunk && !rootTitles.has(bestChunk.path)
+      ? { heading: bestChunk.path, line: bestChunk.line, endLine: bestChunk.endLine }
+      : null,
+  };
 }
 
 function renderKnowledgeCard(entry, config = resolveMemoryConfig(), options = {}) {
@@ -880,12 +1029,42 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
   for (const entry of knowledge.entries) {
     if (!includeInactive && isInactiveStatus(entry.status, config)) continue;
     if (exactId && entry.id.toLowerCase() !== exactId.toLowerCase()) continue;
-    const { score, matched } = exactId
-      ? { score: 100, matched: [`id=${entry.id}`] }
-      : scoreKnowledgeEntry(entry, querySignals, queryTokens);
-    if (score > 0 && score >= minScore) results.push({ ...entry, score, matched });
+    if (exactId) {
+      results.push({
+        ...entry,
+        score: 100,
+        structuredScore: 100,
+        textScore: 0,
+        matched: [`id=${entry.id}`],
+        rrfScore: 1,
+        chunk: null,
+      });
+      continue;
+    }
+    const scored = scoreKnowledgeEntry(entry, querySignals, queryTokens);
+    if (scored.score > 0 && scored.score >= minScore) results.push({ ...entry, ...scored });
   }
-  results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  if (!exactId && results.length > 0) {
+    const byStructured = results
+      .filter(entry => entry.structuredScore > 0)
+      .sort((a, b) => b.structuredScore - a.structuredScore || a.id.localeCompare(b.id));
+    const byText = results
+      .filter(entry => entry.textScore > 0)
+      .sort((a, b) => b.textScore - a.textScore || a.id.localeCompare(b.id));
+    const structuredRank = new Map();
+    const textRank = new Map();
+    byStructured.forEach((entry, index) => structuredRank.set(entry.id, index + 1));
+    byText.forEach((entry, index) => textRank.set(entry.id, index + 1));
+    for (const entry of results) {
+      const structured = structuredRank.get(entry.id);
+      const text = textRank.get(entry.id);
+      entry.rrfScore = (structured ? 1 / (60 + structured) : 0) + (text ? 1 / (60 + text) : 0);
+      entry.fusedScore = entry.score + entry.rrfScore * 100;
+    }
+    results.sort((a, b) => b.fusedScore - a.fusedScore || b.score - a.score || a.id.localeCompare(b.id));
+  } else {
+    results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  }
   const top = results.slice(0, limit);
   return {
     ok: true,
@@ -905,6 +1084,7 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
       line: entry.line,
       endLine: entry.endLine,
       heading: entry.heading || entry.title,
+      ...entry.chunk ? { chunk: entry.chunk } : {},
       card: renderKnowledgeCard(entry, config),
     })),
     total: results.length,
@@ -1681,6 +1861,9 @@ export function createMemoryStore(inputConfig = {}) {
       syncMemoryOnConsolidate: config.syncMemoryOnConsolidate,
       metricsEnabled: config.metricsEnabled,
       metricsMaxBytes: config.metricsMaxBytes,
+      sessionStateBlock: config.sessionStateBlock,
+      sessionStateBudgetBytes: config.sessionStateBudgetBytes,
+      sessionStatePointerThresholdBytes: config.sessionStatePointerThresholdBytes,
       extractRoute: config.extractProvider && config.extractModel
         ? { provider: config.extractProvider, model: config.extractModel }
         : null,
@@ -2136,13 +2319,22 @@ export function createMemoryStore(inputConfig = {}) {
         }
       }
     }
-    const termMatches = (term, lower, tokenSet) => {
-      if (lower.includes(term)) return true;
-      if (!/[\u4e00-\u9fff]/.test(term)) return false;
-      const subTokens = dedupeStrings(tokenizeSearchText(term)).filter(token => token.length > 1 || term.length === 1);
-      if (!subTokens.length) return false;
-      const hits = subTokens.filter(token => tokenSet.has(token)).length;
-      return hits / subTokens.length >= 0.5;
+    const termMatches = (term, hay) => {
+      if (hay.lower.includes(term)) return true;
+      const normalizedTerm = normalizeIdentifier(term);
+      if (normalizedTerm && hay.normalized.includes(normalizedTerm)) return true;
+      if (/[\u4e00-\u9fff]/.test(term)) {
+        const subTokens = dedupeStrings(tokenizeSearchText(term)).filter(token => token.length > 1 || term.length === 1);
+        if (!subTokens.length) return false;
+        const hits = subTokens.filter(token => hay.tokenSet.has(token)).length;
+        if (hits / subTokens.length >= 0.5) return true;
+      }
+      if (term.length >= 4) {
+        for (const token of hay.tokens) {
+          if (token.length >= 4 && trigramSimilarity(term, token) >= 0.7) return true;
+        }
+      }
+      return false;
     };
     const pathWeight = rel => rel.startsWith('notes/') ? 3 : rel.startsWith('rollout_summaries/') ? 3 : rel === 'MEMORY.md' ? 2 : 1;
     const documents = [];
@@ -2164,13 +2356,17 @@ export function createMemoryStore(inputConfig = {}) {
         } catch {
           continue;
         }
-        let heading = '';
+        let headingStack = [];
         const lines = raw.split(/\r?\n/).map((text, index) => {
-          const lower = text.toLowerCase();
-          const tokens = tokenizeSearchText(text);
-          const headingMatch = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(text);
-          if (headingMatch) heading = headingMatch[1].trim();
-          return { number: index + 1, text, lower, tokens, tokenSet: new Set(tokens), heading };
+          const headingMatch = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(text);
+          if (headingMatch) {
+            const level = headingMatch[1].length;
+            while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= level) headingStack.pop();
+            headingStack.push({ level, title: headingMatch[2].trim() });
+          }
+          const heading = headingStack.map(item => item.title).join(' > ');
+          const hay = makeSearchHaystack(heading ? `${heading}\n${text}` : text);
+          return { number: index + 1, text, lower: hay.lower, normalized: hay.normalized, tokens: hay.tokens, tokenSet: hay.tokenSet, heading };
         });
         cached = { mtimeMs: stat.mtimeMs, size: stat.size, lines };
         searchCache.set(file.rel, cached);
@@ -2179,8 +2375,8 @@ export function createMemoryStore(inputConfig = {}) {
       totalLines += lines.length;
       for (const line of lines) totalTokens += line.tokens.length;
       const candidates = [];
-      const pathLower = file.rel.toLowerCase();
-      const pathTerms = terms.filter(term => pathLower.includes(term));
+      const pathHay = makeSearchHaystack(file.rel);
+      const pathTerms = terms.filter(term => termMatches(term, pathHay));
       if (pathTerms.length > 0 && pathTerms.length / terms.length >= 0.6) {
         const contentLine = lines.find(item => item.text.trim() && !/^---\s*$/.test(item.text) && !/^[a-z_]+:\s/i.test(item.text)) || lines.find(item => item.text.trim());
         if (contentLine) {
@@ -2188,8 +2384,9 @@ export function createMemoryStore(inputConfig = {}) {
             line: contentLine,
             matched: pathTerms,
             crossLine: false,
-            windowText: pathLower,
-            windowTokens: tokenizeSearchText(pathLower),
+            windowText: pathHay.lower,
+            windowNormalized: pathHay.normalized,
+            windowTokens: pathHay.tokens,
             pathMatch: true,
           });
         }
@@ -2197,23 +2394,29 @@ export function createMemoryStore(inputConfig = {}) {
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
         if (!line.text.trim()) continue;
-        let matched = terms.filter(term => termMatches(term, line.lower, line.tokenSet));
+        let matched = terms.filter(term => termMatches(term, line));
+        if (matched.length === 0) continue;
         let crossLine = false;
         let windowText = line.lower;
+        let windowNormalized = line.normalized;
         let windowTokens = line.tokens;
         if (matched.length / terms.length < 0.6) {
-          const windowLines = lines.slice(Math.max(0, index - 1), Math.min(lines.length, index + 2));
-          const joined = windowLines.map(item => item.lower).join('\n');
-          const joinedMatched = terms.filter(term => termMatches(term, joined, new Set(windowLines.flatMap(item => item.tokens))));
+          const windowLines = lines
+            .slice(Math.max(0, index - 1), Math.min(lines.length, index + 2))
+            .filter(item => item.heading === line.heading);
+          const joined = (windowLines.length > 0 ? windowLines : [line]).map(item => item.lower).join('\n');
+          const joinedHay = makeSearchHaystack(joined);
+          const joinedMatched = terms.filter(term => termMatches(term, joinedHay));
           if (joinedMatched.length > matched.length && joinedMatched.length / terms.length >= 0.6) {
             matched = joinedMatched;
             crossLine = true;
-            windowText = joined;
-            windowTokens = windowLines.flatMap(item => item.tokens);
+            windowText = joinedHay.lower;
+            windowNormalized = joinedHay.normalized;
+            windowTokens = joinedHay.tokens;
           }
         }
         if (matched.length === 0 || matched.length / terms.length < 0.6) continue;
-        candidates.push({ line, matched, crossLine, windowText, windowTokens });
+        candidates.push({ line, matched, crossLine, windowText, windowNormalized, windowTokens });
       }
       if (candidates.length) documents.push({ file, lines, candidates });
     }
@@ -2230,14 +2433,16 @@ export function createMemoryStore(inputConfig = {}) {
     let total = 0;
     for (const document of documents) {
       for (const candidate of document.candidates) {
-        const { line, matched, crossLine, windowText, windowTokens } = candidate;
+        const { line, matched, crossLine, windowText, windowNormalized, windowTokens } = candidate;
         total += 1;
         const frequency = new Map();
         for (const token of windowTokens) {
           if (queryTokens.includes(token)) frequency.set(token, (frequency.get(token) || 0) + 1);
         }
         let score = matched.length * 1.5;
-        for (const term of matched) score += windowText.includes(term) ? 1 : 0;
+        for (const term of matched) {
+          if (windowText.includes(term) || windowNormalized.includes(normalizeIdentifier(term))) score += 1;
+        }
         for (const token of queryTokens) {
           const tf = frequency.get(token) || 0;
           if (!tf) continue;
@@ -2465,6 +2670,7 @@ export function createMemoryStore(inputConfig = {}) {
       const syncs = events.filter(event => event.event === 'sync');
       const recalls = events.filter(event => event.event === 'recall');
       const searches = events.filter(event => event.event === 'search');
+      const stateEvents = events.filter(event => event.event === 'session_state');
       const usageValue = (event, keys) => {
         if (!event.usage || typeof event.usage !== 'object') return 0;
         for (const key of keys) {
@@ -2517,6 +2723,15 @@ export function createMemoryStore(inputConfig = {}) {
           calls: searches.length,
           avgDurationMs: numberAvg(searches, event => event.durationMs),
           avgResults: numberAvg(searches, event => event.results),
+        },
+        sessionState: {
+          calls: stateEvents.length,
+          injected: stateEvents.filter(event => event.injected === true).length,
+          unchanged: stateEvents.filter(event => event.reason === 'unchanged').length,
+          empty: stateEvents.filter(event => event.reason === 'empty').length,
+          avgBlockChars: numberAvg(stateEvents, event => event.blockChars),
+          maxBlockChars: stateEvents.reduce((max, event) => Math.max(max, Number(event.blockChars) || 0), 0),
+          avgDurationMs: numberAvg(stateEvents, event => event.durationMs),
         },
       };
     } catch {

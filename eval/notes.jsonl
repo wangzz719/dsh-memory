@@ -2,3 +2,4 @@
 {"title":"retry-storm","kind":"fact","text":"Nginx 重试风暴会放大上游 timeout，先检查重试配置。"}
 {"title":"cdn-cert","kind":"fact","text":"CDN 证书过期会导致 5xx，需要提前续期。"}
 {"title":"deploy-rollback","kind":"decision","text":"发布失败时优先回滚到上一稳定版本。"}
+{"title":"nginx-upstream-config","kind":"fact","text":"Nginx upstream 配置漂移 config drift 会导致 502 和重试超时。\n检查 config/nginx/upstream.conf 与 ERR_UPSTREAM_TIMEOUT_502。"}

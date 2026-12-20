@@ -1,5 +1,7 @@
 # DSH persistent memory
 
+English | [中文](README.zh.md)
+
 A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 
 - Keeps a stable system-prompt instruction section and injects a budgeted `memory_summary.md` through a session-frozen runtime-context snapshot, avoiding repeated system-message growth.
@@ -8,7 +10,7 @@ A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 - Maintains a searchable `MEMORY.md` registry, merged `raw_memories.md`, consolidated knowledge, and append-only explicit notes under `notes/`.
 - Supports importing external memory snapshots under `imports/<name>/` (with a manifest and checksums) and searching them through `memory_search`.
 - Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall`; optional `proactiveRecall` injects compact cards on user messages. Cards are whole entries or `file:line` pointers, never sliced mid-entry.
-- Uses BM25-style line/context scoring with Chinese bigrams, path-name matching, heading context, an in-memory search cache, and per-section summary budgets.
+- Uses BM25-style line/context scoring with Chinese bigrams, path-name and heading-path matching, normalized identifier/trigram matching, RRF fusion for structured recall, an in-memory search cache, and per-section summary budgets.
 - Exposes `memory_search`, `memory_recall`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_forget`, `memory_ingest`, and `memory_consolidate` tools.
 
 ## Storage
@@ -58,9 +60,9 @@ Configure one or more read-only knowledge directories with `knowledgeRoots`; the
 
 `memory_recall` accepts a free-text `query`, a `signals` object or `key=value; key2=value2` string (top-level extra keys are also treated as signals), an exact entry `id`, `limit`, and `includeInactive`. Entries whose `status` / `state` / `状态` contains an inactive value (default: `retired`, `archived`, `deprecated`, `obsolete`, `失效`, `已归档`, `废弃`) are skipped unless `includeInactive` is true. Results are ranked by structured-field matches and text overlap, and include matched reasons, complete redacted fields, exact `file:line`/`heading`/`endLine` pointers, and a rendered card.
 
-Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap. Exact field-value matches also count toward the score, so identifier queries such as `cert-expiry` match without being supplied as a signal.
+Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap. Exact field-value matches also count toward the score, so identifier queries such as `cert-expiry` match without being supplied as a signal. Long Markdown entries are chunked by heading path (`A > B > C`); when the best chunk is below the entry root, it is reported as `chunk` with its `line`/`endLine`. Normalized identifiers match punctuation variants (`ERR-UPSTREAM-TIMEOUT` vs `ERR_UPSTREAM_TIMEOUT_502`), and a trigram fallback handles partial identifiers and small typos. Structured-field and text rank lists are fused with reciprocal rank fusion (RRF) before the final ordering.
 
-Card rendering follows a whole-card-or-pointer rule: a full card is rendered without truncating field values (secrets redacted), up to `cardMaxChars`; a card over that budget becomes a compact pointer with `file:line` and a `memory_recall({"id":"..."})` read-back instruction. The JSON `fields` object always carries the complete redacted field values, and the exact `id` lookup returns the entry directly. `memory_search` results include `path`, `line`, nearest Markdown `heading`, and a redacted line snippet; read the full source with `memory_read` using `offset=line`.
+Card rendering follows a whole-card-or-pointer rule: a full card is rendered without truncating field values (secrets redacted), up to `cardMaxChars`; a card over that budget becomes a compact pointer with `file:line` and a `memory_recall({"id":"..."})` read-back instruction. The JSON `fields` object always carries the complete redacted field values, and the exact `id` lookup returns the entry directly. `memory_search` results include `path`, `line`, the nearest Markdown `heading` path, and a redacted line snippet; search matches heading-path context, normalized identifiers, and trigram typos, and windows never cross a heading boundary. Read the full source with `memory_read` using `offset=line`.
 
 The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), step 1 of each turn computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and appends it as a separate recall-only user message via `agent/pre-step`; it does not change the runtime-context snapshot or resend the memory summary. The block packs whole cards; a card that does not fit is replaced by its compact pointer, and the block is never cut mid-card. Identical consecutive recall blocks for the same session are skipped. Recalled entries are historical reference, not proof about the current task.
 
@@ -71,6 +73,7 @@ The stable system-prompt section tells the agent when to call `memory_recall`. I
 - `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules) with no workspace or session-specific fields, so it is identical across sessions and committed once per session instead of appending replacement system messages every turn.
 - `memory:context` is a runtime-context section carrying the current workspace, current session id, and budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
 - `proactiveRecall: true` appends only the recall block (bounded by `recallMaxChars`, default 2,200 characters) as a separate `memory-recall` message when it changes; the frozen memory-summary snapshot is not re-sent. This keeps per-turn overhead bounded, while still preserving prior conversation prefix cache.
+- `sessionStateBlock: true` (default false) appends a deterministic short-term state block as a separate `memory-state` message on step 1 of a turn, only when the rendered block changed or after a compaction. It never touches `memory:instructions` or the frozen `memory:context` snapshot. The block is built by `session-state.mjs` from structured session events (prompts, edits, failed/retried commands and tools, structured decisions), bounded by `sessionStateBudgetBytes` (default 2,048), and items over `sessionStatePointerThresholdBytes` (default 640) or the remaining budget become `session_event_read({"seq":N})` pointers instead of being cut. Each evaluation records a `session_state` metric; `memory_status.metrics.sessionState` summarizes injected/unchanged/empty counts, block size, and duration so token overhead and `llm_call` usage can be compared before and after enabling it.
 
 ## Corrections, forgetting, and privacy
 
@@ -108,6 +111,7 @@ Optional keys:
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Shared memory sync: `syncMemoryOnConsolidate` (default false) runs `scripts/sync-memory.mjs` before (`--pull-only`) and after model consolidation; `syncMemoryScript` optionally overrides the script path.
 - Metrics: `metricsEnabled` (default true) writes `metrics.jsonl`; `metricsMaxBytes` (default 5 MiB) rotates it to `metrics.jsonl.1` when full.
+- Deterministic session state: `sessionStateBlock` (default false), `sessionStateBudgetBytes` (default 2,048), `sessionStatePointerThresholdBytes` (default 640).
 - Paths: `rootPath`, `sessionsRoot`.
 - Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `cardMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
@@ -143,9 +147,18 @@ When `metricsEnabled` is true, the plugin appends one JSON object per line to `m
 - `consolidate_skip`: fingerprint-based skip with `trigger`, `pendingChanges`, and input sizes
 - `sync`: sync phase, duration, and success/failure
 - `recall` / `search`: latency, result counts, and injected/returned character counts (no query text)
+- `session_state`: `injected`, `reason` (`injected` / `unchanged` / `empty` / `error`), `blockChars`, `blockBytes`, `selected`, `pointers`, `omitted`, and `durationMs`
 
 `memory_status` includes a `metrics` summary over the most recent 500 events. The file is host-local and excluded from shared memory sync. Metrics are never injected into system prompts, memory context, or search/recall results, so enabling them does not change the session prompt prefix or cache behavior.
 
+To compare token and LLM-call changes before and after enabling `sessionStateBlock`, keep a `metrics.jsonl` snapshot from each period and run:
+
+```sh
+node scripts/compare-metrics.mjs --before before.jsonl --after after.jsonl
+```
+
 ## Offline evaluation and guard tests
 
-`npm run eval:recall` runs the labeled fixtures under `eval/` (12 structured-knowledge queries and 6 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
+`npm run eval:recall` runs the labeled fixtures under `eval/` (16 structured-knowledge queries and 10 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/retrieval.test.mjs` covers heading-path chunks, identifier/trigram matching, and heading-context search. `test/session-state.test.mjs` and `test/session-state-plugin.test.mjs` cover the deterministic journal, opt-in injection, compaction re-injection, and metrics. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
+
+Open follow-ups are tracked in [TODO.md](TODO.md).

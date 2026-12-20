@@ -4,3 +4,7 @@
 {"id":"s04","query":"发布失败 回滚","expected":"deploy-rollback"}
 {"id":"s05","query":"容量预检","expected":"deploy-capacity"}
 {"id":"s06","query":"retry storm","expected":"retry-storm"}
+{"id":"s07","query":"config/nginx/upstream","expected":"nginx-upstream-config"}
+{"id":"s08","query":"ERR-UPSTREAM-TIMEOUT","expected":"nginx-upstream-config"}
+{"id":"s09","query":"upstrem timeout","expected":"nginx-upstream-config"}
+{"id":"s10","query":"配置漂移 502","expected":"nginx-upstream-config"}
