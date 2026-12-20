@@ -20,6 +20,8 @@ import { createMemoryStore } from '../memory.mjs';
 const GITIGNORE = `# Host-local state (never share)
 /state.json
 /errors.log
+/metrics.jsonl
+/metrics.jsonl.1
 
 # Deterministic generated views (rebuilt by sync-memory)
 /memory_summary.md
