@@ -2148,7 +2148,7 @@ export function createMemoryStore(inputConfig = {}) {
     for (const item of result.results.slice(0, max)) {
       const separator = cards.length ? 2 : 0;
       const full = renderKnowledgeCard(item, config, { ignoreMax: true });
-      if (length + separator + full.length <= config.recallMaxChars) {
+      if (full.length <= config.cardMaxChars && length + separator + full.length <= config.recallMaxChars) {
         cards.push(full);
         length += separator + full.length;
         includedIds.push(item.id);
@@ -2226,23 +2226,28 @@ export function createMemoryStore(inputConfig = {}) {
       `- ${paths.raw} (merged session digests)`,
       `- ${paths.imports}/ (imported external memory snapshots; searchable with memory_search scope=imports)`,
       '',
+      'Lookup order:',
+      '1. Confirm available skills and tool entry points first; load matching skills before acting.',
+      '2. Read project conventions (AGENTS.md, repo docs, CLI help, MCP configuration).',
+      '3. Use memory only to fill in tool paths and historical context; memory never replaces tool discovery.',
+      '4. Execute the task.',
+      '',
       'Decision boundary:',
       '- Skip memory only for clearly self-contained requests (time/date, trivial translation, one-line shell command, simple formatting).',
-      '- Use memory by default when the request mentions a workspace/repo/module/path in the memory summary, asks for prior context or consistency, or depends on earlier project choices.',
+      '- After steps 1-2 above, use memory when the request mentions a workspace/repo/module/path in the memory summary, asks for prior context or consistency, or depends on earlier project choices.',
       '',
-      'Quick memory pass:',
+      'Quick memory pass (after steps 1-2 above):',
+      '- Reuse tool paths, conventions, and facts already established in the current conversation before calling memory_search.',
       '1. Skim the memory summary in the runtime-context snapshot and extract task-relevant keywords.',
       '2. Search MEMORY.md and imported memory snapshots with memory_search (or normal file tools) using those keywords.',
       '3. Only if MEMORY.md points to a relevant file, open 1-2 files under rollout_summaries/ or notes/ with memory_read.',
       '4. If there are no relevant hits, stop memory lookup and continue normally.',
-      'Keep the lookup lightweight (ideally <= 4-6 steps).',
       ...(config.recallEnabled && config.knowledgeRoots.length
         ? [
             '',
             'Structured knowledge recall:',
             `- Structured knowledge is indexed from: ${config.knowledgeRoots.join(', ')}`,
-            '- When the task may match indexed knowledge, call memory_recall with a free-text query and/or structured signals (key=value or a signals object) before broad exploration.',
-            '- Historical entries are prior reference, not proof about the current task. Verify against current evidence.',
+            '- After Lookup order steps 1-2, when the task may match indexed knowledge, call memory_recall with a free-text query and/or structured signals (key=value or a signals object); use it alongside the quick memory pass and before broad exploration.',
           ]
         : []),
       '',
@@ -2263,15 +2268,14 @@ export function createMemoryStore(inputConfig = {}) {
       '</session_ids>',
       '</dsh-mem-citation>',
       '```',
+      '- This block covers files under the memory root; cite `memory_recall` knowledge entries inline by `file:line`.',
       '- Use paths relative to the memory root and exact line ranges. Do not cite memory_summary.md. Never include memory citations in pull-request messages.',
       '',
       'Updating memories:',
       '- Update memory ONLY when the user explicitly asks to remember, forget, or correct something.',
       '- Use memory_note to append a small note under notes/ (use kind=correction or forget for corrections/forget requests); do not edit generated memory files directly.',
       '- Use memory_forget to archive an existing note by path when the user explicitly asks to forget it.',
-      '- Use memory_consolidate to run model-based memory merging; to rebuild from existing sessions, use memory_ingest; to inspect counts and paths, use memory_status.',
-      '',
-      'When memory is likely relevant, start with the quick memory pass above before deep repo exploration.',
+      '- Use memory_consolidate to run model-based memory merging; to rebuild from existing sessions, use memory_ingest; to inspect counts, paths, recall stats, and metrics, use memory_status.',
     ].join('\n');
   }
 

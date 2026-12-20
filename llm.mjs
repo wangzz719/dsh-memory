@@ -25,7 +25,7 @@ const EXTRACT_SYSTEM = `You extract durable memory from one agent session transc
 Return ONLY valid JSON (no markdown fences) with this exact shape:
 {
   "task": "one concise sentence describing the session task",
-  "outcome": "success" | "partial" | "failure" | "unknown",
+  "outcome": "success",
   "user_requests": ["..."],
   "assistant_outcomes": ["..."],
   "preferences": ["durable user preferences or corrections"],
@@ -34,6 +34,7 @@ Return ONLY valid JSON (no markdown fences) with this exact shape:
   "references": ["key file paths, URLs, session/ticket ids"]
 }
 Rules:
+- "outcome" must be one of: success, partial, failure, unknown.
 - Be concise and factual; do not invent details not present in the transcript.
 - Prefer durable information over one-off details; omit secrets, credentials, tokens.
 - Keep at most 8 items per array; each item is one line.
@@ -60,7 +61,9 @@ Rules:
 
 function limitText(text, maxChars) {
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 30))}\n…input truncated for model budget…`;
+  const marker = '\n…input truncated for model budget…';
+  if (maxChars <= marker.length) return text.slice(0, Math.max(0, maxChars));
+  return `${text.slice(0, maxChars - marker.length)}${marker}`;
 }
 
 function delay(ms) {
@@ -146,9 +149,6 @@ function buildExtractPrompt(digest, maxChars) {
 function buildConsolidatePrompt(input, config) {
   const { previous, notes, summaries, imports = [] } = input;
   const lines = [
-    'Previous consolidated memory (JSON):',
-    previous ? JSON.stringify(previous, null, 2) : '(none)',
-    '',
     'Explicit user notes (newest first):',
   ];
   const noteSlice = notes.slice(0, config.maxLlmNotes);
@@ -190,7 +190,21 @@ function buildConsolidatePrompt(input, config) {
       if (item.registry) lines.push('MEMORY.md excerpt:', item.registry, '');
     }
   }
-  return limitText(lines.join('\n'), config.maxLlmInputChars);
+  const newMaterial = lines.join('\n');
+  const previousSection = [
+    'Previous consolidated memory (JSON):',
+    previous ? JSON.stringify(previous) : '(none)',
+  ].join('\n');
+  const maxChars = config.maxLlmInputChars;
+  if (newMaterial.length + 2 + previousSection.length <= maxChars) {
+    return `${newMaterial}\n\n${previousSection}`;
+  }
+  const previousCap = Math.floor(maxChars * 0.4);
+  const newCap = Math.max(0, maxChars - previousCap - 2);
+  const fittedNew = limitText(newMaterial, newCap);
+  const previousBudget = Math.max(0, maxChars - fittedNew.length - 2);
+  const fittedPrevious = limitText(previousSection, previousBudget);
+  return `${fittedNew}\n\n${fittedPrevious}`;
 }
 
 function consolidationFingerprint(input) {

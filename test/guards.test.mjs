@@ -60,6 +60,10 @@ test('tool schemas are byte-identical across plugin loads and have no dynamic to
     ]);
     const serialized = JSON.stringify(left);
     assert.doesNotMatch(serialized, /memory-a|memory-b|\/tmp\/|session-/);
+    const search = first.tools.get('memory_search');
+    assert.match(search.description, /typo-tolerant matching/);
+    assert.match(search.parameters.properties.query.description, /within the same heading/);
+    assert.doesNotMatch(search.description, /literal substring/);
     const recall = first.tools.get('memory_recall');
     assert.ok(recall.parameters.properties.id, 'memory_recall exposes exact id lookup');
   } finally {
@@ -80,6 +84,28 @@ test('memory prompt is static across sessions and contains no dynamic session fi
   const other = createMemoryStore({ rootPath: path.join(root, 'memory') });
   other.init();
   assert.equal(other.renderPrompt(), first);
+});
+
+test('memory prompt puts skill and tool discovery before memory lookup', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory'), knowledgeRoots: [knowledge] });
+  store.init();
+  const prompt = store.renderPrompt();
+  const skillEntry = prompt.indexOf('1. Confirm available skills and tool entry points first');
+  const conventions = prompt.indexOf('2. Read project conventions');
+  const memoryLookup = prompt.indexOf('3. Use memory only to fill in tool paths and historical context');
+  const execute = prompt.indexOf('4. Execute the task.');
+  assert.ok(skillEntry >= 0, 'prompt names skill and tool entry confirmation first');
+  assert.ok(conventions > skillEntry, 'project conventions follow tool entry confirmation');
+  assert.ok(memoryLookup > conventions, 'memory lookup follows project conventions');
+  assert.ok(execute > memoryLookup, 'task execution follows memory lookup');
+  assert.match(prompt, /memory never replaces tool discovery/);
+  assert.match(prompt, /Quick memory pass \(after steps 1-2 above\):/);
+  assert.match(prompt, /Reuse tool paths, conventions, and facts already established in the current conversation/);
+  assert.match(prompt, /After Lookup order steps 1-2/);
+  assert.match(prompt, /cite `memory_recall` knowledge entries inline/);
 });
 
 test('metrics recording does not alter prompts, context, summary, or search results', () => {
@@ -163,6 +189,26 @@ test('recall cards, fields, and blocks redact secrets', () => {
   assert.match(serialized, /\[redacted\]/);
   const block = store.buildRecallBlock({ query: 'secret leak', minScore: 0 });
   assert.doesNotMatch(block.block, /abcdefghijklmnopqrstuvwxyz/);
+});
+
+test('proactive recall enforces cardMaxChars before recallMaxChars', () => {
+  const root = tempRoot();
+  const knowledge = path.join(root, 'knowledge');
+  fs.mkdirSync(knowledge, { recursive: true });
+  fs.writeFileSync(path.join(knowledge, 'mid.md'), `---\nid: mid-entry\ntitle: Mid entry\n---\n# Mid entry\n\n## Summary\n\nneedle summary.\n\n## Details\n\n- **note**：${'word '.repeat(120)}\n`);
+  const store = createMemoryStore({
+    rootPath: path.join(root, 'memory'),
+    knowledgeRoots: [knowledge],
+    cardMaxChars: 400,
+    recallMaxChars: 2200,
+  });
+  store.init();
+  const block = store.buildRecallBlock({ query: 'needle', minScore: 0 });
+  assert.ok(block.block.length <= store.config.recallMaxChars);
+  assert.deepEqual(block.includedIds, []);
+  assert.deepEqual(block.pointerIds, ['mid-entry']);
+  assert.ok(block.block.includes('- read:'));
+  assert.ok(block.block.length < store.config.cardMaxChars);
 });
 
 test('plugin sources contain no network client call sites', () => {

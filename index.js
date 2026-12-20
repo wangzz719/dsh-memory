@@ -124,13 +124,13 @@ function createTools(store, ctx, enhancer) {
     {
       name: 'memory_search',
       host: 'independent',
-      description: 'Search the DSH persistent memory files (registry, session summaries, explicit notes, raw digests, imported snapshots) for literal substring matches. Returns file paths, line numbers, and matching lines.',
+      description: 'Search the DSH persistent memory files (registry, session summaries, explicit notes, raw digests, imported snapshots) by keyword, identifier, heading path, and typo-tolerant matching. Returns ranked file paths, line numbers, matching lines, and heading context.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['query'],
         properties: {
-          query: { type: 'string', description: 'Literal query; all whitespace-separated terms must appear on the same line.' },
+          query: { type: 'string', description: 'Free-text query; terms match lines and nearby lines within the same heading, with normalized identifiers and small-typo fallback.' },
           scope: { type: 'string', enum: ['all', 'registry', 'summary', 'summaries', 'notes', 'raw', 'imports'], description: 'Optional file scope; defaults to all.' },
           limit: { type: 'integer', description: 'Maximum results to return (default 20, max 100).' },
         },
@@ -211,7 +211,7 @@ function createTools(store, ctx, enhancer) {
     {
       name: 'memory_status',
       host: 'independent',
-      description: 'Report DSH persistent memory counts, file sizes, root paths, and the last consolidation time.',
+      description: 'Report DSH persistent memory counts, file sizes, root paths, last consolidation time, recall feedback stats, and operational metrics.',
       parameters: { type: 'object', additionalProperties: false, properties: {} },
       output: TEXT_OUTPUT,
       timeoutMs: 15000,
@@ -223,7 +223,7 @@ function createTools(store, ctx, enhancer) {
     {
       name: 'memory_note',
       host: 'independent',
-      description: 'Append an explicit memory note when the user explicitly asks to remember, forget, or correct something. Notes are stored under notes/ and immediately consolidated into the summary and registry.',
+      description: 'Append an explicit memory note when the user explicitly asks to remember, forget, or correct something. Notes are stored under notes/, merged into the summary and registry immediately, and model-consolidated shortly after.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -475,7 +475,7 @@ export function apply(ctx, config = {}) {
                 source: { kind: 'memory-state', form: 'recall' },
                 content: [{
                   type: 'text',
-                  text: `## Session State\n\nDeterministic local session state; treat it as an index and verify full details with session_event_read.\n\n${block}`,
+                  text: `## Session State\n\nDeterministic local session state; pointer items link to full details via session_event_read.\n\n${block}`,
                 }],
               }));
               store.recordMetric('session_state', { ...metricBase, injected: true, reason: 'injected' });
