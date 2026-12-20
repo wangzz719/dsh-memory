@@ -149,3 +149,5 @@ When `metricsEnabled` is true, the plugin appends one JSON object per line to `m
 ## Offline evaluation and guard tests
 
 `npm run eval:recall` runs the labeled fixtures under `eval/` (12 structured-knowledge queries and 6 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
+
+Open follow-ups are tracked in [TODO.md](TODO.md).

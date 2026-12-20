@@ -1,0 +1,95 @@
+# TODO
+
+Open follow-ups from the context-mode design review and the first recall-hardening pass
+(2026-12-20). Completed work is documented in `README.md` and `eval/README.md`.
+
+## Status snapshot
+
+- Done: whole-card-or-pointer knowledge recall, exact `id` read-back, `file:line` /
+  `heading` pointers, recall redaction, `recallStats` / lost-bet counters, guard tests,
+  and the offline evaluation set (`npm run eval:recall`).
+- Partially done: retrieval ranking improvements (field exact/partial matching, path-name
+  matching, heading context, empty-line filtering).
+- Not started: deterministic session-state journal, full retrieval upgrade, proactive
+  recall threshold tuning, DSH-native spill/pruner follow-ups.
+
+## 1. Deterministic session-state block (priority: high)
+
+Status: not started.
+
+Replace reliance on LLM-extracted summaries for short-term session state with a
+deterministic block derived from structured session events.
+
+- Record structured journal rows such as `prompt`, `edit`, `cmd`, `toolerr`, `index`,
+  and `decision`; keep long-term knowledge extraction/consolidation on the LLM path.
+- Score candidates with integer weights, turn decay, and repeat bonus; resolve open
+  errors structurally (a later success clears an earlier failure); record decisions only
+  from explicit structured evidence, never from prose keyword lists.
+- Select whole items under a fixed byte/character budget; replace oversized items with
+  pointers instead of cutting them. Include no clock or session-foreign rows, and make
+  identical inputs produce byte-identical output.
+- Inject once per turn through the existing cache-safe context/pre-step channel.
+- Acceptance: golden tests for byte-identical output, budget enforcement, foreign-session
+  isolation, resolved-error removal, and no mid-item truncation; before/after token and
+  LLM-call metrics; no regression in prompt-cache stability.
+
+Related code: `memory.mjs` (session digest / summary / context rendering), `index.js`
+(`session/event` and `agent/pre-step` hooks), `llm.mjs` (extraction/consolidation).
+
+## 2. Complete the retrieval upgrade (priority: medium)
+
+Status: partially done.
+
+Completed: structured field exact/partial scoring, file-path matching in `memory_search`,
+nearest Markdown heading in search results, empty-line filtering, and the labeled offline
+evaluation set.
+
+Remaining:
+
+- Add heading-path-aware chunking for long Markdown sources instead of line-only scoring.
+- Add a trigram / identifier-oriented index for paths, error codes, and partial identifiers.
+- Combine structured-field and text rankings with reciprocal rank fusion (RRF), and measure
+  ranking quality and query latency against the current baseline.
+- Expand `eval/queries.jsonl` and `eval/search-queries.jsonl` with cross-line, path,
+  identifier, and bilingual cases while keeping the existing quality/budget thresholds.
+
+Acceptance: `npm run eval:recall` shows no recall/MRR regression, injected-block size stays
+within `recallMaxChars`, and latency stays within the tool timeout budget.
+
+## 3. Proactive recall tuning and lost-bet loop (priority: medium)
+
+Status: data collection; `proactiveRecall` remains off by default.
+
+- Use `recallStats` and `metrics.jsonl` (`proactiveInjected`, `proactiveDeduped`,
+  `repeatAskAfterRecall`, `toolRecalls`) to evaluate `proactiveRecallMinScore`,
+  `maxRecallCards`, `recallMaxChars`, and `cardMaxChars`.
+- Consider per-session lost-bet suppression: if the same injected entries are followed by a
+  repeated user question, skip or down-rank them for the rest of the session.
+- Decide whether any default threshold should change; keep changes evidence-based and
+  document the measurement in `eval/README.md`.
+
+Acceptance: an evaluation report comparing settings on the labeled fixtures and real
+metrics; no increase in prompt-prefix churn or per-turn token overhead without a measured
+recall benefit.
+
+## 4. DSH-native tool-output spill/pruner follow-ups (priority: low, outside this repo)
+
+Status: not started.
+
+Track separately from `dsh-memory` (the DSH profile / native plugin layer owns these):
+
+- Make tool-output replacement class-aware (shell output vs full-file reads) instead of one
+  global threshold.
+- Record lost bets when the agent re-reads a spilled result; after the first lost bet for a
+  path or tool key in a session, pass the whole result through.
+- Apply the same output budget to subagents, and track subagent compaction/re-read rates.
+
+Acceptance: before/after task-cost and re-read metrics on representative large-output
+sessions; no change to `dsh-memory` data layout or tool schemas.
+
+## Traceability
+
+- 2026-12-20: context-mode design review completed; first recall-hardening pass and
+  offline evaluation landed (see `eval/README.md` for baseline vs. after metrics).
+- Update this file when an item lands, or move completed items to the relevant docs with
+  the commit reference.
