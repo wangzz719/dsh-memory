@@ -9,13 +9,16 @@ Open follow-ups from the context-mode design review and the first recall-hardeni
   `heading` pointers, recall redaction, `recallStats` / lost-bet counters, guard tests,
   and the offline evaluation set (`npm run eval:recall`).
 - Partially done: retrieval ranking improvements (field exact/partial matching, path-name
-  matching, heading context, empty-line filtering).
-- Not started: deterministic session-state journal, full retrieval upgrade, proactive
+  matching, heading context, empty-line filtering); deterministic session-state journal
+  module and golden tests (not yet injected).
+- Not started: opt-in session-state injection/config, full retrieval upgrade, proactive
   recall threshold tuning, DSH-native spill/pruner follow-ups.
 
 ## 1. Deterministic session-state block (priority: high)
 
-Status: not started.
+Status: in progress. The pure journal projection/renderer and golden tests are in
+`session-state.mjs` and `test/session-state.test.mjs`; opt-in config and `agent/pre-step`
+injection are not wired yet.
 
 Replace reliance on LLM-extracted summaries for short-term session state with a
 deterministic block derived from structured session events.
@@ -33,7 +36,8 @@ deterministic block derived from structured session events.
   isolation, resolved-error removal, and no mid-item truncation; before/after token and
   LLM-call metrics; no regression in prompt-cache stability.
 
-Related code: `memory.mjs` (session digest / summary / context rendering), `index.js`
+Related code: `session-state.mjs` (journal projection, scoring, selection, rendering),
+`memory.mjs` (session digest / summary / context rendering), `index.js`
 (`session/event` and `agent/pre-step` hooks), `llm.mjs` (extraction/consolidation).
 
 ## 2. Complete the retrieval upgrade (priority: medium)
@@ -91,5 +95,7 @@ sessions; no change to `dsh-memory` data layout or tool schemas.
 
 - 2026-12-20: context-mode design review completed; first recall-hardening pass and
   offline evaluation landed (see `eval/README.md` for baseline vs. after metrics).
+- 2026-12-20: deterministic session-state journal projection/renderer and golden tests
+  landed; injection and metrics comparison remain open.
 - Update this file when an item lands, or move completed items to the relevant docs with
   the commit reference.

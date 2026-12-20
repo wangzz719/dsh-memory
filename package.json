@@ -18,6 +18,7 @@
   "files": [
     "index.js",
     "memory.mjs",
+    "session-state.mjs",
     "llm.mjs",
     "host-runtime.js",
     "cordis.patch.yml",
