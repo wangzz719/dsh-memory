@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Persistent memory",
-    "description": "File-based memory for DSH: injects a summary into the system prompt, records session summaries, exposes memory search/read/note tools, and consolidates explicit notes into a searchable registry."
+    "description": "File-based memory for DSH: injects a summary into the system prompt, records session summaries, exposes memory search/recall/read/list/status/note/forget/ingest/consolidate tools, and consolidates notes and session extracts into a searchable registry."
   }
 }

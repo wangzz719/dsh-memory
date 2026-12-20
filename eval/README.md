@@ -14,7 +14,7 @@ Fixtures:
 
 Metrics:
 
-- `recall@1`, `recall@top`, `MRR` for the first expected entry/path.
+- `recall@1`, `recall@top` (top 3 by default, printed as `recall@3`), `MRR` for the first expected entry/path.
 - `avgInjectedChars`, `maxInjectedChars` for `buildRecallBlock`.
 
 Measured on 2026-12-20 with the fixture in this directory, before and after the retrieval

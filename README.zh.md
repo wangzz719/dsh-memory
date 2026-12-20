@@ -9,7 +9,7 @@
 - 通过已配置的 DSH LLM 路由从会话中抽取结构化记忆，并跨会话归并记忆。
 - 维护可检索的 `MEMORY.md` 登记簿、合并后的 `raw_memories.md`、归并知识，以及 `notes/` 下只追加的显式笔记。
 - 支持在 `imports/<name>/` 下导入外部记忆快照（含清单和校验和），并可通过 `memory_search` 检索。
-- 通过 `memory_recall` 从配置的 `knowledgeRoots` 召回结构化知识模式与案例；可选的 `proactiveRecall` 会在用户消息上注入精简卡片。卡片始终是完整条目或 `file:line` 指针，不会在条目中间截断。
+- 通过 `memory_recall` 从配置的 `knowledgeRoots` 召回结构化知识模式与案例；可选的 `proactiveRecall` 会在用户消息上注入精简卡片。卡片始终是完整条目或 `file:line` 指针。
 - 使用类 BM25 的行/上下文打分，支持中文二元组、路径名与标题路径匹配、规范化标识符/trigram 匹配、结构化召回的 RRF 融合、内存中的搜索缓存，以及按章节划分的摘要预算。
 - 暴露 `memory_search`、`memory_recall`、`memory_read`、`memory_list`、`memory_status`、`memory_note`、`memory_forget`、`memory_ingest` 和 `memory_consolidate` 工具。
 
@@ -48,7 +48,11 @@ node scripts/import-snapshot.mjs --name external \
 
 当模型不可用、超时或返回非法 JSON 时，两个阶段都会回退到确定性的摘要/归并。模型调用在实时轮次和笔记写入后于后台调度；`memory_ingest` 和 `memory_consolidate` 被调用时会同步执行。
 
-为控制成本，可把 `extractProvider`/`extractModel` 和 `consolidationProvider`/`consolidationModel` 指向更便宜的模型，并降低 `extractMaxTokens` / `consolidateMaxTokens`；实时摘要写入会按会话事件签名去重，避免 `turn/end` 与 `session/disposed` 对同一状态重复抽取。实时模型归并每个会话每成功抽取 `consolidateEveryTurns` 次才执行一次（默认 5）；在 `session/disposed` 时，只有待归并抽取数不少于 `consolidateDisposeMinTurns`（默认 2），或待处理变更总数达到 `consolidateDisposeMinChanges`（默认 2）时，才会冲刷待归并内容；显式笔记仍会在短暂防抖后归并，手动工具则立即执行。若笔记、会话摘要和导入快照自上次成功归并后没有变化，也会跳过归并；超过 `llmTimeoutMs` 的模型调用会报告 `model call timed out after <ms>ms`，而不是笼统的中止错误。
+为控制成本，可把 `extractProvider`/`extractModel` 和 `consolidationProvider`/`consolidationModel` 指向更便宜的模型，并降低 `extractMaxTokens` / `consolidateMaxTokens`。
+
+实时摘要写入会按会话事件签名去重，避免 `turn/end` 与 `session/disposed` 对同一状态重复抽取。实时模型归并每个会话每成功抽取 `consolidateEveryTurns` 次才执行一次（默认 5）；在 `session/disposed` 时，只有待归并抽取数不少于 `consolidateDisposeMinTurns`（默认 2），或待处理变更总数达到 `consolidateDisposeMinChanges`（默认 2）时，才会冲刷待归并内容。显式笔记仍会在短暂防抖后归并，手动工具则立即执行。
+
+若笔记、会话摘要和导入快照自上次成功归并后没有变化，也会跳过归并。超过 `llmTimeoutMs` 的模型调用会报告 `model call timed out after <ms>ms`，而不是笼统的中止错误。
 
 ## 结构化知识召回
 
@@ -58,13 +62,23 @@ node scripts/import-snapshot.mjs --name external \
 - **多条目文档**：没有 id frontmatter 且包含 `##` 标题的 Markdown 文件，会按每个标题拆分为一个条目。
 - **结构化字段**：frontmatter 键以及 `- **field**：value`、`- field: value`、`**field**: value` 等字段行都会成为可检索字段。在 `signals` / `fields` / `metadata` 字段内，`key=value; key2=value2` 形式的键值对也会被解析为字段。
 
-`memory_recall` 接受自由文本 `query`、`signals` 对象或 `key=value; key2=value2` 字符串（顶层额外键也会被视为信号）、精确条目 `id`、`limit` 和 `includeInactive`。若条目的 `status` / `state` / `状态` 包含非活跃值（默认：`retired`、`archived`、`deprecated`、`obsolete`、`失效`、`已归档`、`废弃`），除非 `includeInactive` 为 true，否则会被跳过。结果按结构化字段匹配和文本重叠排序，并包含匹配原因、完整且脱敏后的字段、精确的 `file:line`/`heading`/`endLine` 指针，以及渲染后的卡片。
+`memory_recall` 接受自由文本 `query`、`signals` 对象或 `key=value; key2=value2` 字符串（顶层额外键也会被视为信号）、精确条目 `id`、`limit` 和 `includeInactive`。
 
-默认排除规则会把索引/日志/原始/模式/归档文件挡在知识索引之外（`log.md`、`index.md`、`schema/**`、`*-original.md`、`archives/**`、`log/**`）；可用 `knowledgeExclude` 覆盖。卡片默认跳过元数据字段（`type`、`source_*`、`evidence_*`、时间戳等），优先展示 `summary` / `match` / `signals` / `earlier_checks` 以及配置的 `cardFieldPriority` 字段，并把与查询匹配的字段排在前面。`minScore`（默认 `1.0`）用于过滤弱纯文本命中；结构化字段匹配的权重高于自由文本重叠。字段值的精确匹配也会计入得分，因此像 `cert-expiry` 这样的标识符查询无需作为 signal 传入也能命中。较长的 Markdown 条目会按标题路径（`A > B > C`）切块；当最佳块不是条目根标题时，结果通过 `chunk` 返回该块及其 `line`/`endLine`。规范化标识符可匹配标点变体（`ERR-UPSTREAM-TIMEOUT` 与 `ERR_UPSTREAM_TIMEOUT_502`），trigram 回退用于部分标识符和小拼写误差。结构化字段排名与文本排名会通过倒数排名融合（RRF）后再排序。
+若条目的 `status` / `state` / `状态` 包含非活跃值（默认：`retired`、`archived`、`deprecated`、`obsolete`、`失效`、`已归档`、`废弃`），除非 `includeInactive` 为 true，否则会被跳过。结果按结构化字段匹配和文本重叠排序，并包含匹配原因、完整且脱敏后的字段、精确的 `file:line`/`heading`/`endLine` 指针，以及渲染后的卡片。
 
-卡片渲染遵循“整卡或指针”规则：完整卡片不截断字段值（密钥会脱敏），上限为 `cardMaxChars`；超出预算的卡片会变成紧凑指针，包含 `file:line` 和 `memory_recall({"id":"..."})` 回读指令。JSON 的 `fields` 对象始终携带完整且脱敏后的字段值，精确 `id` 查询会直接返回该条目。`memory_search` 结果包含 `path`、`line`、最近的 Markdown `heading` 路径以及脱敏后的行片段；搜索会匹配标题路径上下文、规范化标识符和 trigram 近似拼写，跨行窗口不会跨越标题边界。可用 `memory_read` 并传入 `offset=line` 读取完整源文件。
+默认排除规则会把索引/日志/原始/模式/归档文件挡在知识索引之外（`log.md`、`index.md`、`schema/**`、`*-original.md`、`archives/**`、`log/**`）；可用 `knowledgeExclude` 覆盖。
 
-稳定的 system prompt 段落会告诉 agent 何时调用 `memory_recall`。如果启用 `proactiveRecall`（默认关闭），每轮第 1 步会计算一个紧凑的召回块（最多 `maxRecallCards` 张卡片，受 `recallMaxChars` 约束，并按 `proactiveRecallMinScore` 默认 2 过滤），再通过 `agent/pre-step` 作为独立的仅召回用户消息追加；它不会改变 runtime-context 快照，也不会重发记忆摘要。召回块按整卡装填；放不下的卡片会替换为紧凑指针，绝不会在卡片中间截断。同一会话中连续相同的召回块会被跳过。召回条目只是历史参考，不是当前任务的证据。
+卡片默认跳过元数据字段（`type`、`source_*`、`evidence_*`、时间戳等），优先展示 `summary` / `match` / `signals` / `earlier_checks` 以及配置的 `cardFieldPriority` 字段，并把与查询匹配的字段排在前面。`minScore`（默认 `1.0`）用于过滤弱纯文本命中；结构化字段匹配的权重高于自由文本重叠。字段值的精确匹配也会计入得分，因此像 `cert-expiry` 这样的标识符查询无需作为 signal 传入也能命中。
+
+较长的 Markdown 条目会按标题路径（`A > B > C`）切块；当最佳块不是条目根标题时，结果通过 `chunk` 返回该块及其 `line`/`endLine`。规范化标识符可匹配标点变体（`ERR-UPSTREAM-TIMEOUT` 与 `ERR_UPSTREAM_TIMEOUT_502`），trigram 回退用于部分标识符和小拼写误差。结构化字段排名与文本排名会通过倒数排名融合（RRF）后再排序。
+
+卡片渲染遵循“整卡或指针”规则：完整卡片不截断字段值（密钥会脱敏），上限为 `cardMaxChars`；超出预算的卡片会变成紧凑指针，包含 `file:line` 和 `memory_recall({"id":"..."})` 回读指令。JSON 的 `fields` 对象始终携带完整且脱敏后的字段值，精确 `id` 查询会直接返回该条目。
+
+`memory_search` 结果包含 `path`、`line`、最近的 Markdown `heading` 路径以及脱敏后的行片段。搜索会匹配标题路径上下文、规范化标识符和 trigram 近似拼写，跨行窗口不会跨越标题边界。可用 `memory_read` 并传入 `offset=line` 读取完整源文件。
+
+稳定的 system prompt 段落会告诉 agent 何时调用 `memory_recall`。
+
+如果启用 `proactiveRecall`（默认关闭），每轮第 1 步会计算一个紧凑的召回块（最多 `maxRecallCards` 张卡片，受 `recallMaxChars` 约束，并按 `proactiveRecallMinScore` 默认 2 过滤），再通过 `agent/pre-step` 作为独立的仅召回用户消息追加；它不会改变 runtime-context 快照，也不会重发记忆摘要。召回块按整卡装填，放不下的卡片会替换为紧凑指针。同一会话中连续相同的召回块会被跳过。召回条目只是历史参考，不是当前任务的证据。
 
 `memory_status`（以及 `state.json`）会报告 `recallStats`：`proactiveInjected`、`proactiveSkipped`、`proactiveDeduped`、`toolRecalls`、`repeatAskAfterRecall` 和 `lastInjected`（会话 id、展示的条目 id、查询哈希与长度）。`repeatAskAfterRecall` 统计在注入主动召回块之后，新用户消息与上一条相似的情况，为调整 `proactiveRecallMinScore` 和卡片预算提供一个轻量的 lost-bet 信号。
 
@@ -73,7 +87,8 @@ node scripts/import-snapshot.mjs --name external \
 - `memory:instructions` 是静态 system prompt 段（记忆使用、引用、验证、更新规则），不含工作区或会话特定字段，因此跨会话一致，每个会话只提交一次，而不是每轮追加替换 system 消息。
 - `memory:context` 是 runtime-context 段，携带当前工作区、当前会话 id 和受预算约束的记忆摘要。它在会话内冻结（首次使用时计算，并复用到会话销毁），因此 runtime-context 快照每个会话只变化一次，而不是每次记忆更新都变化。新会话读取最新摘要；实时文件仍可通过 `memory_search` 检索。
 - `proactiveRecall: true` 只在召回块变化时，把它作为独立的 `memory-recall` 消息追加（受 `recallMaxChars` 约束，默认 2,200 字符）；冻结的记忆摘要快照不会重发。这样每轮开销有界，同时保留此前的对话前缀缓存。
-- `sessionStateBlock: true`（默认 false）会在每轮第 1 步把确定性的短期状态块作为独立的 `memory-state` 消息追加，且只在渲染结果变化或压缩后注入。它不会触碰 `memory:instructions` 或冻结的 `memory:context` 快照。状态块由 `session-state.mjs` 从结构化会话事件（prompt、编辑、失败/重试的命令和工具、结构化决策）生成，受 `sessionStateBudgetBytes`（默认 2,048）约束；超过 `sessionStatePointerThresholdBytes`（默认 640）或剩余预算的条目会变成 `session_event_read({"seq":N})` 指针，而不是被截断。每次评估都会记录 `session_state` 指标；`memory_status.metrics.sessionState` 汇总注入/未变化/空块次数、块大小和耗时，便于对比启用前后的 token 开销与 `llm_call` 使用量。
+- `sessionStateBlock: true`（默认 false）会在每轮第 1 步把确定性的短期状态块作为独立的 `memory-state` 消息追加，且只在渲染结果变化或压缩后注入。它不会触碰 `memory:instructions` 或冻结的 `memory:context` 快照。
+- 状态块由 `session-state.mjs` 从结构化会话事件（prompt、编辑、失败/重试的命令和工具、结构化决策）生成，受 `sessionStateBudgetBytes`（默认 2,048）约束。超过 `sessionStatePointerThresholdBytes`（默认 640）或剩余预算的条目会变成 `session_event_read({"seq":N})` 指针，而不是被截断。每次评估都会记录 `session_state` 指标；`memory_status.metrics.sessionState` 汇总注入/未变化/空块次数、块大小和耗时，便于对比启用前后的 token 开销与 `llm_call` 使用量。
 
 ## 纠正、遗忘与隐私
 
@@ -84,7 +99,7 @@ node scripts/import-snapshot.mjs --name external \
 
 ## 配置
 
-`cordis.patch.yml` 中的插件行配置：
+插件行配置示例（仓库当前生效的配置见 `cordis.patch.yml`）：
 
 ```yaml
 - insert:
@@ -107,7 +122,7 @@ node scripts/import-snapshot.mjs --name external \
 - 路由：`extractProvider`、`extractModel`、`consolidationProvider`、`consolidationModel`。省略时使用当前会话路由或 DSH 默认模型选择。
 - 预算：`maxSummaryChars`、`maxSummaryNotes`、`maxSummarySessions`、`maxUserRequests`、`maxAssistantOutcomes`、`maxUserRequestChars`、`maxAssistantChars`、`maxLlmInputChars`、`maxLlmSummaries`、`maxLlmNotes`。
 - 模型控制：`llmTimeoutMs`、`extractMaxTokens`、`consolidateMaxTokens`、`llmExtract`、`llmConsolidate`、`consolidateEveryTurns`（实时归并频率，默认 5；设为 1 恢复每轮归并）、`consolidateDisposeMinTurns` 和 `consolidateDisposeMinChanges`（`session/disposed` 冲刷的最低阈值，默认均为 2；设为 1 恢复无条件冲刷）。
-- 会话记忆：`sessionMemory`（默认 true）启用自动会话摘要和 `memory_ingest` 工具；仅需知识库时可设为 false。
+- 会话记忆：`sessionMemory`（默认 true）启用自动会话摘要和 `memory_ingest` 工具；`autoSummarize`（在 `sessionMemory` 为 true 时默认 true）控制轮次结束时的实时摘要；仅需知识库时可设 `sessionMemory: false`。
 - 导入控制：`maxImportChars` 限制每个导入的 `memory_summary.md` / `MEMORY.md` 进入归并提示词的字符量。
 - 共享记忆同步：`syncMemoryOnConsolidate`（默认 false）在模型归并前后运行 `scripts/sync-memory.mjs`（归并前带 `--pull-only`）；`syncMemoryScript` 可选覆盖脚本路径。
 - 指标：`metricsEnabled`（默认 true）写入 `metrics.jsonl`；`metricsMaxBytes`（默认 5 MiB）写满后轮转为 `metrics.jsonl.1`。
