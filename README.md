@@ -1,5 +1,7 @@
 # DSH persistent memory
 
+English | [中文](README.zh.md)
+
 A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 
 - Keeps a stable system-prompt instruction section and injects a budgeted `memory_summary.md` through a session-frozen runtime-context snapshot, avoiding repeated system-message growth.
