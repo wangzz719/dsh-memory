@@ -2237,6 +2237,7 @@ export function createMemoryStore(inputConfig = {}) {
       '- After steps 1-2 above, use memory when the request mentions a workspace/repo/module/path in the memory summary, asks for prior context or consistency, or depends on earlier project choices.',
       '',
       'Quick memory pass (after steps 1-2 above):',
+      '- Reuse tool paths, conventions, and facts already established in the current conversation; do not repeat memory_search when the context already has them.',
       '1. Skim the memory summary in the runtime-context snapshot and extract task-relevant keywords.',
       '2. Search MEMORY.md and imported memory snapshots with memory_search (or normal file tools) using those keywords.',
       '3. Only if MEMORY.md points to a relevant file, open 1-2 files under rollout_summaries/ or notes/ with memory_read.',

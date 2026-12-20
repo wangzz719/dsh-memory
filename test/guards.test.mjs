@@ -97,6 +97,7 @@ test('memory prompt puts skill and tool discovery before memory lookup', () => {
   assert.ok(execute > memoryLookup, 'task execution follows memory lookup');
   assert.match(prompt, /memory never replaces tool discovery/);
   assert.match(prompt, /Quick memory pass \(after steps 1-2 above\):/);
+  assert.match(prompt, /Reuse tool paths, conventions, and facts already established in the current conversation/);
 });
 
 test('metrics recording does not alter prompts, context, summary, or search results', () => {
