@@ -1,0 +1,6 @@
+{"id":"s01","query":"发布窗口 容量不足","expected":"deploy-capacity"}
+{"id":"s02","query":"Nginx 重试风暴 timeout","expected":"retry-storm"}
+{"id":"s03","query":"CDN 证书过期 5xx","expected":"cdn-cert"}
+{"id":"s04","query":"发布失败 回滚","expected":"deploy-rollback"}
+{"id":"s05","query":"容量预检","expected":"deploy-capacity"}
+{"id":"s06","query":"retry storm","expected":"retry-storm"}

@@ -7,8 +7,8 @@ A Host-only DSH plugin that adds a persistent memory system to DeepSeek Harness:
 - Uses the configured DSH LLM route to extract structured memory from sessions and merge memory across sessions.
 - Maintains a searchable `MEMORY.md` registry, merged `raw_memories.md`, consolidated knowledge, and append-only explicit notes under `notes/`.
 - Supports importing external memory snapshots under `imports/<name>/` (with a manifest and checksums) and searching them through `memory_search`.
-- Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall`; optional `proactiveRecall` injects compact cards on user messages.
-- Uses BM25-style line/context scoring with Chinese bigrams, an in-memory search cache, and per-section summary budgets.
+- Recalls structured knowledge patterns and cases from configured `knowledgeRoots` through `memory_recall`; optional `proactiveRecall` injects compact cards on user messages. Cards are whole entries or `file:line` pointers, never sliced mid-entry.
+- Uses BM25-style line/context scoring with Chinese bigrams, path-name matching, heading context, an in-memory search cache, and per-section summary budgets.
 - Exposes `memory_search`, `memory_recall`, `memory_read`, `memory_list`, `memory_status`, `memory_note`, `memory_forget`, `memory_ingest`, and `memory_consolidate` tools.
 
 ## Storage
@@ -23,7 +23,7 @@ Default root: `~/.dsh/memory/` (or `$DSH_HOME/memory/`). It contains:
 - `notes/` — explicit notes written only when the user asks to remember, forget, or correct something.
 - `notes/archive/` — notes archived by `memory_forget`; preserved for audit and excluded from summary/search.
 - `imports/<name>/` — imported external memory snapshots, with `manifest.json` recording source, file counts, and checksums.
-- `state.json` — ingestion, consolidation, and model-call bookkeeping.
+- `state.json` — ingestion, consolidation, model-call bookkeeping, and proactive-recall feedback counters (`recallStats`).
 
 ## Importing external memory
 
@@ -45,7 +45,7 @@ Stage 2 consolidation merges previous `consolidated.json`, explicit notes, and r
 
 Both stages fall back to deterministic summaries/consolidation when the model is unavailable, times out, or returns invalid JSON. Model calls are scheduled in the background after live turns and notes; `memory_ingest` and `memory_consolidate` run them synchronously when invoked.
 
-For cost control, point `extractProvider`/`extractModel` and `consolidationProvider`/`consolidationModel` at a cheaper model and lower `extractMaxTokens` / `consolidateMaxTokens`; live summary writes are de-duplicated per session event signature so `turn/end` and `session/disposed` do not extract the same state twice.
+For cost control, point `extractProvider`/`extractModel` and `consolidationProvider`/`consolidationModel` at a cheaper model and lower `extractMaxTokens` / `consolidateMaxTokens`; live summary writes are de-duplicated per session event signature so `turn/end` and `session/disposed` do not extract the same state twice. Live model consolidation runs only every `consolidateEveryTurns` successful extracts per session (default 5), and pending consolidation is flushed on `session/disposed`; explicit notes still consolidate after a short debounce and manual tools run immediately. Consolidation is also skipped when notes, session summaries, and imported snapshots are unchanged since the last successful merge, and a model call that exceeds `llmTimeoutMs` reports `model call timed out after <ms>ms` instead of a generic abort.
 
 ## Structured knowledge recall
 
@@ -55,17 +55,21 @@ Configure one or more read-only knowledge directories with `knowledgeRoots`; the
 - **Multi-entry document**: a Markdown file without an id frontmatter and with `##` headings is split into one entry per heading.
 - **Structured fields**: frontmatter keys and field lines such as `- **field**：value`, `- field: value`, or `**field**: value` become searchable fields. Inside `signals` / `fields` / `metadata` fields, `key=value; key2=value2` pairs are also parsed into fields.
 
-`memory_recall` accepts a free-text `query`, a `signals` object or `key=value; key2=value2` string (top-level extra keys are also treated as signals), `limit`, and `includeInactive`. Entries whose `status` / `state` / `状态` contains an inactive value (default: `retired`, `archived`, `deprecated`, `obsolete`, `失效`, `已归档`, `废弃`) are skipped unless `includeInactive` is true. Results are ranked by structured-field matches and text overlap, and include matched reasons, fields, file path, and a rendered card.
+`memory_recall` accepts a free-text `query`, a `signals` object or `key=value; key2=value2` string (top-level extra keys are also treated as signals), an exact entry `id`, `limit`, and `includeInactive`. Entries whose `status` / `state` / `状态` contains an inactive value (default: `retired`, `archived`, `deprecated`, `obsolete`, `失效`, `已归档`, `废弃`) are skipped unless `includeInactive` is true. Results are ranked by structured-field matches and text overlap, and include matched reasons, complete redacted fields, exact `file:line`/`heading`/`endLine` pointers, and a rendered card.
 
-Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap.
+Default exclusions keep index/log/raw/schema/archive files out of the knowledge index (`log.md`, `index.md`, `schema/**`, `*-original.md`, `archives/**`, `log/**`); override them with `knowledgeExclude`. Cards skip metadata fields by default (`type`, `source_*`, `evidence_*`, timestamps, etc.), prioritize `summary` / `match` / `signals` / `earlier_checks` and other configured `cardFieldPriority` fields, and show query-matched fields first. `minScore` (default `1.0`) filters weak text-only hits; structured field matches are weighted higher than free-text overlap. Exact field-value matches also count toward the score, so identifier queries such as `cert-expiry` match without being supplied as a signal.
 
-The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), step 1 of each turn computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and appends it as a separate recall-only user message via `agent/pre-step`; it does not change the runtime-context snapshot or resend the memory summary. Identical consecutive recall blocks for the same session are skipped. Recalled entries are historical reference, not proof about the current task.
+Card rendering follows a whole-card-or-pointer rule: a full card is rendered without truncating field values (secrets redacted), up to `cardMaxChars`; a card over that budget becomes a compact pointer with `file:line` and a `memory_recall({"id":"..."})` read-back instruction. The JSON `fields` object always carries the complete redacted field values, and the exact `id` lookup returns the entry directly. `memory_search` results include `path`, `line`, nearest Markdown `heading`, and a redacted line snippet; read the full source with `memory_read` using `offset=line`.
+
+The stable system-prompt section tells the agent when to call `memory_recall`. If `proactiveRecall` is enabled (default false), step 1 of each turn computes a compact recall block (up to `maxRecallCards`, bounded by `recallMaxChars`, filtered by `proactiveRecallMinScore` default 2) and appends it as a separate recall-only user message via `agent/pre-step`; it does not change the runtime-context snapshot or resend the memory summary. The block packs whole cards; a card that does not fit is replaced by its compact pointer, and the block is never cut mid-card. Identical consecutive recall blocks for the same session are skipped. Recalled entries are historical reference, not proof about the current task.
+
+`memory_status` (and `state.json`) reports `recallStats`: `proactiveInjected`, `proactiveSkipped`, `proactiveDeduped`, `toolRecalls`, `repeatAskAfterRecall`, and `lastInjected` (session id, shown entry ids, query hash and length). `repeatAskAfterRecall` counts a new user message similar to the previous one after a proactive block was injected, giving a lightweight lost-bet signal for tuning `proactiveRecallMinScore` and the card budget.
 
 ### Context injection and token behavior
 
 - `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules) with no workspace or session-specific fields, so it is identical across sessions and committed once per session instead of appending replacement system messages every turn.
 - `memory:context` is a runtime-context section carrying the current workspace, current session id, and budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
-- `proactiveRecall: true` appends only the recall block (typically ~500-600 tokens) as a separate `memory-recall` message when it changes; the frozen memory-summary snapshot is not re-sent. This keeps per-turn overhead bounded, while still preserving prior conversation prefix cache.
+- `proactiveRecall: true` appends only the recall block (bounded by `recallMaxChars`, default 2,200 characters) as a separate `memory-recall` message when it changes; the frozen memory-summary snapshot is not re-sent. This keeps per-turn overhead bounded, while still preserving prior conversation prefix cache.
 
 ## Corrections, forgetting, and privacy
 
@@ -98,11 +102,12 @@ Optional keys:
 
 - Routes: `extractProvider`, `extractModel`, `consolidationProvider`, `consolidationModel`. If omitted, the session route or DSH default model selection is used.
 - Budgets: `maxSummaryChars`, `maxSummaryNotes`, `maxSummarySessions`, `maxUserRequests`, `maxAssistantOutcomes`, `maxUserRequestChars`, `maxAssistantChars`, `maxLlmInputChars`, `maxLlmSummaries`, `maxLlmNotes`.
-- Model controls: `llmTimeoutMs`, `extractMaxTokens`, `consolidateMaxTokens`, `llmExtract`, `llmConsolidate`.
+- Model controls: `llmTimeoutMs`, `extractMaxTokens`, `consolidateMaxTokens`, `llmExtract`, `llmConsolidate`, `consolidateEveryTurns` (live consolidation cadence, default 5; 1 restores per-turn consolidation).
 - Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
+- Shared memory sync: `syncMemoryOnConsolidate` (default false) runs `scripts/sync-memory.mjs` before (`--pull-only`) and after model consolidation; `syncMemoryScript` optionally overrides the script path.
 - Paths: `rootPath`, `sessionsRoot`.
-- Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
+- Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `cardMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
 
 ## Notes and limits
@@ -112,3 +117,22 @@ Optional keys:
 - Structured recall reads `knowledgeRoots` read-only and never writes to them; `knowledgeRoots` are not copied into `~/.dsh/memory`.
 - Generated files (`memory_summary.md`, `MEMORY.md`, `raw_memories.md`) should not be edited directly. Add notes with `memory_note` or edit `notes/`, then run `memory_consolidate`.
 - `memory_ingest` reads DSH `session.v4.jsonl.zstd` logs and requires Node.js with zstd support.
+
+## Sharing memory between hosts
+
+`scripts/sync-memory.mjs` syncs the shared parts of a memory folder through a private Git repository. It tracks `notes/`, `rollout_summaries/`, `imports/`, and `consolidated.json`; host-local `state.json`, `errors.log`, and generated `memory_summary.md` / `MEMORY.md` / `raw_memories.md` stay untracked and are rebuilt deterministically after each pull.
+
+```bash
+# First host: initialize the memory repo and push to a private bare repo
+node scripts/sync-memory.mjs --root ~/.dsh/memory --init --remote devbox:/home/wangzhizhao/repos/dsh-memory-data.git
+
+# Other host: clone the bare repo to ~/.dsh/memory, restore its local state.json,
+# then run the same sync command
+node scripts/sync-memory.mjs --root ~/.dsh/memory
+```
+
+For two-host use, enable `syncMemoryOnConsolidate: true` on both hosts: before every model consolidation the plugin runs the sync script with `--pull-only` to fetch the latest shared memory, and after saving `consolidated.json` it runs a full sync (commit, rebase, push). Conflicts on `consolidated.json` are auto-resolved by keeping the local merge and rebasing it on top of the remote; other conflicts still stop and require manual resolution. A simpler alternative is a single writer: keep `llmConsolidate: true` on one host and `llmConsolidate: false` on the other; the non-writer still writes summaries and deterministic views, which are absorbed on the next writer consolidation.
+
+## Offline evaluation and guard tests
+
+`npm run eval:recall` runs the labeled fixtures under `eval/` (12 structured-knowledge queries and 6 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
