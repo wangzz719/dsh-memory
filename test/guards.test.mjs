@@ -82,6 +82,36 @@ test('memory prompt is static across sessions and contains no dynamic session fi
   assert.equal(other.renderPrompt(), first);
 });
 
+test('metrics recording does not alter prompts, context, summary, or search results', () => {
+  const root = tempRoot();
+  const memoryRoot = path.join(root, 'memory');
+  const store = createMemoryStore({ rootPath: memoryRoot });
+  store.init();
+  store.addNote({ text: 'Metrics guard note.', kind: 'fact' });
+  const beforePrompt = store.renderPrompt();
+  const beforeContext = store.renderMemoryContext({ cwd: '/tmp/ws', sessionId: 'metrics-guard' });
+  const beforeSummary = fs.readFileSync(path.join(memoryRoot, 'memory_summary.md'), 'utf8');
+  const beforeSearch = store.search({ query: 'Metrics guard note' });
+
+  store.recordMetric('llm_call', {
+    kind: 'consolidate',
+    trigger: 'manual',
+    durationMs: 12,
+    inputChars: 100,
+    outputChars: 40,
+    ok: true,
+  });
+  store.recordMetric('search', { durationMs: 1, results: 1 });
+
+  assert.equal(store.renderPrompt(), beforePrompt);
+  assert.equal(store.renderMemoryContext({ cwd: '/tmp/ws', sessionId: 'metrics-guard' }), beforeContext);
+  assert.equal(fs.readFileSync(path.join(memoryRoot, 'memory_summary.md'), 'utf8'), beforeSummary);
+  assert.deepEqual(store.search({ query: 'Metrics guard note' }), beforeSearch);
+  assert.ok(fs.existsSync(path.join(memoryRoot, 'metrics.jsonl')));
+  const searchAll = store.search({ query: 'metrics.jsonl', scope: 'all' });
+  assert.ok(!searchAll.results.some(item => item.path === 'metrics.jsonl'));
+});
+
 test('summary and recall injection stay within budgets and never slice cards mid-entry', () => {
   const root = tempRoot();
   const knowledge = path.join(root, 'knowledge');

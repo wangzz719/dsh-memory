@@ -154,8 +154,12 @@ export function resolveMemoryConfig(input = {}) {
     llmExtract: raw.llmExtract !== false,
     llmConsolidate: raw.llmConsolidate !== false,
     consolidateEveryTurns: positiveInt(raw.consolidateEveryTurns, 5, 1, 1000, 'consolidateEveryTurns'),
+    consolidateDisposeMinTurns: positiveInt(raw.consolidateDisposeMinTurns, 2, 1, 1000, 'consolidateDisposeMinTurns'),
+    consolidateDisposeMinChanges: positiveInt(raw.consolidateDisposeMinChanges, 2, 1, 1000, 'consolidateDisposeMinChanges'),
     syncMemoryOnConsolidate: raw.syncMemoryOnConsolidate === true,
     syncMemoryScript: typeof raw.syncMemoryScript === 'string' ? raw.syncMemoryScript.trim() : '',
+    metricsEnabled: raw.metricsEnabled !== false,
+    metricsMaxBytes: positiveInt(raw.metricsMaxBytes, 5 * 1024 * 1024, 64 * 1024, 100 * 1024 * 1024, 'metricsMaxBytes'),
     extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
     extractModel: typeof raw.extractModel === 'string' ? raw.extractModel.trim() : '',
     consolidationProvider: typeof raw.consolidationProvider === 'string' ? raw.consolidationProvider.trim() : '',
@@ -1142,6 +1146,7 @@ export function createMemoryStore(inputConfig = {}) {
     imports: path.join(root, 'imports'),
     state: path.join(root, 'state.json'),
     errors: path.join(root, 'errors.log'),
+    metrics: path.join(root, 'metrics.jsonl'),
   };
   let summaryCache = { mtimeMs: -1, size: -1, text: '' };
   const searchCache = new Map();
@@ -1671,7 +1676,11 @@ export function createMemoryStore(inputConfig = {}) {
       llmExtract: config.llmExtract,
       llmConsolidate: config.llmConsolidate,
       consolidateEveryTurns: config.consolidateEveryTurns,
+      consolidateDisposeMinTurns: config.consolidateDisposeMinTurns,
+      consolidateDisposeMinChanges: config.consolidateDisposeMinChanges,
       syncMemoryOnConsolidate: config.syncMemoryOnConsolidate,
+      metricsEnabled: config.metricsEnabled,
+      metricsMaxBytes: config.metricsMaxBytes,
       extractRoute: config.extractProvider && config.extractModel
         ? { provider: config.extractProvider, model: config.extractModel }
         : null,
@@ -1698,6 +1707,7 @@ export function createMemoryStore(inputConfig = {}) {
       lastRecall: state.recall || null,
       recallStats: state.recallStats || null,
       lastConsolidatedAt: state.lastConsolidatedAt,
+      metrics: metricsSummary(),
       files: {
         summary: paths.summary,
         registry: paths.registry,
@@ -1706,6 +1716,7 @@ export function createMemoryStore(inputConfig = {}) {
         notes: paths.notes,
         summaries: paths.summaries,
         imports: paths.imports,
+        metrics: paths.metrics,
       },
     };
   }
@@ -1918,15 +1929,25 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function recall(input = {}) {
+    const startedAt = Date.now();
     if (!config.recallEnabled) {
       return { ok: true, disabled: true, query: input.query || '', signals: {}, results: [], total: 0, filesScanned: 0 };
     }
     const result = recallKnowledge(getKnowledgeIndex(), input, config);
     recordRecall(result);
+    recordMetric('recall', {
+      source: 'tool',
+      queryChars: typeof input.query === 'string' ? input.query.length : 0,
+      signalKeys: input.signals && typeof input.signals === 'object' ? Object.keys(input.signals).length : 0,
+      results: Array.isArray(result.results) ? result.results.length : 0,
+      topScore: result.results?.[0]?.score ?? null,
+      durationMs: Date.now() - startedAt,
+    });
     return result;
   }
 
   function buildRecallBlock(input = {}) {
+    const startedAt = Date.now();
     if (!config.recallEnabled) {
       return {
         block: '',
@@ -1959,7 +1980,18 @@ export function createMemoryStore(inputConfig = {}) {
       }
       break;
     }
-    return { block: cards.join('\n\n'), result, includedIds, pointerIds };
+    const block = cards.join('\n\n');
+    recordMetric('recall', {
+      source: 'proactive',
+      queryChars: typeof input.query === 'string' ? input.query.length : 0,
+      signalKeys: input.signals && typeof input.signals === 'object' ? Object.keys(input.signals).length : 0,
+      results: Array.isArray(result.results) ? result.results.length : 0,
+      included: includedIds.length,
+      pointers: pointerIds.length,
+      blockChars: block.length,
+      durationMs: Date.now() - startedAt,
+    });
+    return { block, result, includedIds, pointerIds };
   }
 
   function archiveNote(input = {}) {
@@ -2075,6 +2107,7 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function search(input = {}) {
+    const startedAt = Date.now();
     const query = typeof input.query === 'string' ? input.query.trim() : '';
     if (!query) throw new Error('memory_search query must be non-empty');
     if (query.includes('\0')) throw new Error('memory_search query must not contain NUL');
@@ -2227,7 +2260,22 @@ export function createMemoryStore(inputConfig = {}) {
     results.sort((a, b) => {
       return b.score - a.score || pathWeight(b.path) - pathWeight(a.path) || a.path.localeCompare(b.path) || a.line - b.line;
     });
-    return { query, scope, total, truncated: total > results.length || results.length > limit, results: results.slice(0, limit) };
+    const limited = results.slice(0, limit);
+    const resultChars = limited.reduce((sum, item) => {
+      return sum + item.path.length + item.text.length
+        + (item.heading?.length || 0) + (item.context?.length || 0);
+    }, 0);
+    recordMetric('search', {
+      scope,
+      queryChars: query.length,
+      terms: terms.length,
+      results: limited.length,
+      total,
+      truncated: total > results.length || results.length > limit,
+      resultChars,
+      durationMs: Date.now() - startedAt,
+    });
+    return { query, scope, total, truncated: total > results.length || results.length > limit, results: limited };
   }
 
   function read(input = {}) {
@@ -2366,6 +2414,116 @@ export function createMemoryStore(inputConfig = {}) {
     }
   }
 
+  function recordMetric(event, data = {}) {
+    if (!config.metricsEnabled) return;
+    try {
+      ensureDir(root);
+      try {
+        const stat = fs.statSync(paths.metrics);
+        if (stat.size >= config.metricsMaxBytes) {
+          const rotated = `${paths.metrics}.1`;
+          fs.rmSync(rotated, { force: true });
+          fs.renameSync(paths.metrics, rotated);
+        }
+      } catch {
+        // Missing or unreadable metrics file is created below.
+      }
+      const payload = {
+        ts: new Date().toISOString(),
+        event,
+        ...data,
+      };
+      fs.appendFileSync(paths.metrics, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // Metrics must never break memory operations.
+    }
+  }
+
+  function metricsSummary({ maxLines = 500 } = {}) {
+    if (!config.metricsEnabled) return { enabled: false, file: paths.metrics };
+    try {
+      const text = fs.existsSync(paths.metrics) ? fs.readFileSync(paths.metrics, 'utf8') : '';
+      const lines = text.split(/\r?\n/).filter(Boolean).slice(-maxLines);
+      const events = [];
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed === 'object') events.push(parsed);
+        } catch {
+          // Ignore a partial or corrupt line.
+        }
+      }
+      const numberSum = (items, getter) => items.reduce((sum, item) => {
+        const value = Number(getter(item));
+        return sum + (Number.isFinite(value) ? value : 0);
+      }, 0);
+      const numberAvg = (items, getter) => items.length ? Math.round(numberSum(items, getter) / items.length) : 0;
+      const llmCalls = events.filter(event => event.event === 'llm_call');
+      const extractCalls = llmCalls.filter(event => event.kind === 'extract');
+      const consolidateCalls = llmCalls.filter(event => event.kind === 'consolidate');
+      const skips = events.filter(event => event.event === 'consolidate_skip');
+      const syncs = events.filter(event => event.event === 'sync');
+      const recalls = events.filter(event => event.event === 'recall');
+      const searches = events.filter(event => event.event === 'search');
+      const usageValue = (event, keys) => {
+        if (!event.usage || typeof event.usage !== 'object') return 0;
+        for (const key of keys) {
+          const value = Number(event.usage[key]);
+          if (Number.isFinite(value)) return value;
+        }
+        return 0;
+      };
+      return {
+        enabled: true,
+        file: paths.metrics,
+        sampledEvents: events.length,
+        lastAt: events.at(-1)?.ts || null,
+        llm: {
+          calls: llmCalls.length,
+          ok: llmCalls.filter(event => event.ok === true).length,
+          failed: llmCalls.filter(event => event.ok !== true).length,
+          avgDurationMs: numberAvg(llmCalls, event => event.durationMs),
+          maxDurationMs: llmCalls.reduce((max, event) => Math.max(max, Number(event.durationMs) || 0), 0),
+          totalInputChars: numberSum(llmCalls, event => event.inputChars),
+          totalOutputChars: numberSum(llmCalls, event => event.outputChars),
+          totalPromptTokens: numberSum(llmCalls, event => usageValue(event, ['promptTokens', 'inputTokens'])),
+          totalCompletionTokens: numberSum(llmCalls, event => usageValue(event, ['completionTokens', 'outputTokens'])),
+          totalCacheReadTokens: numberSum(llmCalls, event => usageValue(event, ['cacheReadTokens', 'cachedTokens', 'cache_read_input_tokens'])),
+          extract: {
+            calls: extractCalls.length,
+            avgDurationMs: numberAvg(extractCalls, event => event.durationMs),
+            totalInputChars: numberSum(extractCalls, event => event.inputChars),
+            totalOutputChars: numberSum(extractCalls, event => event.outputChars),
+          },
+          consolidate: {
+            calls: consolidateCalls.length,
+            avgDurationMs: numberAvg(consolidateCalls, event => event.durationMs),
+            totalInputChars: numberSum(consolidateCalls, event => event.inputChars),
+            totalOutputChars: numberSum(consolidateCalls, event => event.outputChars),
+          },
+        },
+        consolidateSkips: skips.length,
+        sync: {
+          calls: syncs.length,
+          failed: syncs.filter(event => event.ok !== true).length,
+          avgDurationMs: numberAvg(syncs, event => event.durationMs),
+        },
+        recall: {
+          calls: recalls.length,
+          avgDurationMs: numberAvg(recalls, event => event.durationMs),
+          avgBlockChars: numberAvg(recalls, event => event.blockChars),
+        },
+        search: {
+          calls: searches.length,
+          avgDurationMs: numberAvg(searches, event => event.durationMs),
+          avgResults: numberAvg(searches, event => event.results),
+        },
+      };
+    } catch {
+      return { enabled: true, file: paths.metrics, error: 'metrics file unreadable' };
+    }
+  }
+
   return {
     config,
     paths,
@@ -2393,5 +2551,7 @@ export function createMemoryStore(inputConfig = {}) {
     list,
     ingestSessions,
     recordError,
+    recordMetric,
+    metricsSummary,
   };
 }

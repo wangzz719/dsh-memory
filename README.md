@@ -24,6 +24,7 @@ Default root: `~/.dsh/memory/` (or `$DSH_HOME/memory/`). It contains:
 - `notes/archive/` — notes archived by `memory_forget`; preserved for audit and excluded from summary/search.
 - `imports/<name>/` — imported external memory snapshots, with `manifest.json` recording source, file counts, and checksums.
 - `state.json` — ingestion, consolidation, model-call bookkeeping, and proactive-recall feedback counters (`recallStats`).
+- `metrics.jsonl` — host-local append-only operational metrics (model call latency, input/output sizes, usage if provided, consolidation skips, sync timings, recall/search timings); never contains query text or secrets.
 
 ## Importing external memory
 
@@ -45,7 +46,7 @@ Stage 2 consolidation merges previous `consolidated.json`, explicit notes, and r
 
 Both stages fall back to deterministic summaries/consolidation when the model is unavailable, times out, or returns invalid JSON. Model calls are scheduled in the background after live turns and notes; `memory_ingest` and `memory_consolidate` run them synchronously when invoked.
 
-For cost control, point `extractProvider`/`extractModel` and `consolidationProvider`/`consolidationModel` at a cheaper model and lower `extractMaxTokens` / `consolidateMaxTokens`; live summary writes are de-duplicated per session event signature so `turn/end` and `session/disposed` do not extract the same state twice. Live model consolidation runs only every `consolidateEveryTurns` successful extracts per session (default 5), and pending consolidation is flushed on `session/disposed`; explicit notes still consolidate after a short debounce and manual tools run immediately. Consolidation is also skipped when notes, session summaries, and imported snapshots are unchanged since the last successful merge, and a model call that exceeds `llmTimeoutMs` reports `model call timed out after <ms>ms` instead of a generic abort.
+For cost control, point `extractProvider`/`extractModel` and `consolidationProvider`/`consolidationModel` at a cheaper model and lower `extractMaxTokens` / `consolidateMaxTokens`; live summary writes are de-duplicated per session event signature so `turn/end` and `session/disposed` do not extract the same state twice. Live model consolidation runs only every `consolidateEveryTurns` successful extracts per session (default 5), and pending consolidation is flushed on `session/disposed` only when the disposing session has at least `consolidateDisposeMinTurns` pending extracts (default 2) or total pending changes reach `consolidateDisposeMinChanges` (default 2); explicit notes still consolidate after a short debounce and manual tools run immediately. Consolidation is also skipped when notes, session summaries, and imported snapshots are unchanged since the last successful merge, and a model call that exceeds `llmTimeoutMs` reports `model call timed out after <ms>ms` instead of a generic abort.
 
 ## Structured knowledge recall
 
@@ -102,10 +103,11 @@ Optional keys:
 
 - Routes: `extractProvider`, `extractModel`, `consolidationProvider`, `consolidationModel`. If omitted, the session route or DSH default model selection is used.
 - Budgets: `maxSummaryChars`, `maxSummaryNotes`, `maxSummarySessions`, `maxUserRequests`, `maxAssistantOutcomes`, `maxUserRequestChars`, `maxAssistantChars`, `maxLlmInputChars`, `maxLlmSummaries`, `maxLlmNotes`.
-- Model controls: `llmTimeoutMs`, `extractMaxTokens`, `consolidateMaxTokens`, `llmExtract`, `llmConsolidate`, `consolidateEveryTurns` (live consolidation cadence, default 5; 1 restores per-turn consolidation).
+- Model controls: `llmTimeoutMs`, `extractMaxTokens`, `consolidateMaxTokens`, `llmExtract`, `llmConsolidate`, `consolidateEveryTurns` (live consolidation cadence, default 5; 1 restores per-turn consolidation), `consolidateDisposeMinTurns` and `consolidateDisposeMinChanges` (minimum thresholds for `session/disposed` flush, default 2 each; 1 restores unconditional flush).
 - Session memory: `sessionMemory` (default true) enables automatic session summaries and the `memory_ingest` tool; set false for a knowledge-only profile.
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Shared memory sync: `syncMemoryOnConsolidate` (default false) runs `scripts/sync-memory.mjs` before (`--pull-only`) and after model consolidation; `syncMemoryScript` optionally overrides the script path.
+- Metrics: `metricsEnabled` (default true) writes `metrics.jsonl`; `metricsMaxBytes` (default 5 MiB) rotates it to `metrics.jsonl.1` when full.
 - Paths: `rootPath`, `sessionsRoot`.
 - Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `cardMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
@@ -120,11 +122,11 @@ Optional keys:
 
 ## Sharing memory between hosts
 
-`scripts/sync-memory.mjs` syncs the shared parts of a memory folder through a private Git repository. It tracks `notes/`, `rollout_summaries/`, `imports/`, and `consolidated.json`; host-local `state.json`, `errors.log`, and generated `memory_summary.md` / `MEMORY.md` / `raw_memories.md` stay untracked and are rebuilt deterministically after each pull.
+`scripts/sync-memory.mjs` syncs the shared parts of a memory folder through a private Git repository. It tracks `notes/`, `rollout_summaries/`, `imports/`, and `consolidated.json`; host-local `state.json`, `errors.log`, `metrics.jsonl`, and generated `memory_summary.md` / `MEMORY.md` / `raw_memories.md` stay untracked and are rebuilt deterministically after each pull.
 
 ```bash
 # First host: initialize the memory repo and push to a private bare repo
-node scripts/sync-memory.mjs --root ~/.dsh/memory --init --remote devbox:/home/wangzhizhao/repos/dsh-memory-data.git
+node scripts/sync-memory.mjs --root ~/.dsh/memory --init --remote user@host:/path/to/dsh-memory-data.git
 
 # Other host: clone the bare repo to ~/.dsh/memory, restore its local state.json,
 # then run the same sync command
@@ -132,6 +134,17 @@ node scripts/sync-memory.mjs --root ~/.dsh/memory
 ```
 
 For two-host use, enable `syncMemoryOnConsolidate: true` on both hosts: before every model consolidation the plugin runs the sync script with `--pull-only` to fetch the latest shared memory, and after saving `consolidated.json` it runs a full sync (commit, rebase, push). Conflicts on `consolidated.json` are auto-resolved by keeping the local merge and rebasing it on top of the remote; other conflicts still stop and require manual resolution. A simpler alternative is a single writer: keep `llmConsolidate: true` on one host and `llmConsolidate: false` on the other; the non-writer still writes summaries and deterministic views, which are absorbed on the next writer consolidation.
+
+## Operational metrics
+
+When `metricsEnabled` is true, the plugin appends one JSON object per line to `metrics.jsonl`:
+
+- `llm_call`: `kind` (`extract` / `consolidate`), `trigger` (`turn` / `dispose` / `note` / `manual` / `ingest`), `model`, `durationMs`, `inputChars`, `outputChars`, `ok`, `error`, and `usage` when the provider reports token counts
+- `consolidate_skip`: fingerprint-based skip with `trigger`, `pendingChanges`, and input sizes
+- `sync`: sync phase, duration, and success/failure
+- `recall` / `search`: latency, result counts, and injected/returned character counts (no query text)
+
+`memory_status` includes a `metrics` summary over the most recent 500 events. The file is host-local and excluded from shared memory sync. Metrics are never injected into system prompts, memory context, or search/recall results, so enabling them does not change the session prompt prefix or cache behavior.
 
 ## Offline evaluation and guard tests
 

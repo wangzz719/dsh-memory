@@ -8,6 +8,8 @@
         llmExtract: true
         llmConsolidate: true
         consolidateEveryTurns: 5
+        consolidateDisposeMinTurns: 2
+        consolidateDisposeMinChanges: 2
         llmTimeoutMs: 180000
         maxLlmInputChars: 60000
         maxImportChars: 6000

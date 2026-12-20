@@ -236,6 +236,37 @@ test('consolidateNow runs memory sync before and after a model merge when enable
   enhancer.close();
 });
 
+test('metrics log records model calls, skips, and a status summary', async () => {
+  const root = tempRoot();
+  const store = createMemoryStore({ rootPath: root });
+  store.init();
+  store.addNote({ text: 'Track memory operations.', kind: 'preference', cwd: '/tmp/ws' });
+  const { ctx } = makeCtx([CONSOLIDATE_JSON]);
+  const enhancer = createMemoryEnhancer({ store, ctx });
+  const first = await enhancer.consolidateNow({ useLlm: true, trigger: 'manual' });
+  assert.equal(first.ok, true);
+  const second = await enhancer.consolidateNow({ useLlm: true, trigger: 'manual' });
+  assert.equal(second.skipped, true);
+
+  const metricsFile = path.join(root, 'metrics.jsonl');
+  const events = fs.readFileSync(metricsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const call = events.find(event => event.event === 'llm_call' && event.kind === 'consolidate');
+  assert.ok(call, 'expected a consolidate llm_call metric');
+  assert.equal(call.ok, true);
+  assert.equal(call.trigger, 'manual');
+  assert.equal(typeof call.durationMs, 'number');
+  assert.ok(call.inputChars > 0);
+  assert.ok(call.outputChars > 0);
+  assert.ok(events.some(event => event.event === 'consolidate_skip'));
+
+  const status = store.status();
+  assert.equal(status.metrics.enabled, true);
+  assert.equal(status.metrics.llm.calls, 1);
+  assert.equal(status.metrics.consolidateSkips, 1);
+  assert.equal(status.files.metrics, metricsFile);
+  enhancer.close();
+});
+
 test('configured extract route overrides session and default routes', async () => {
   const root = tempRoot();
   const store = createMemoryStore({
@@ -332,7 +363,13 @@ test('plugin apply consolidates every N turns and flushes on session/disposed', 
       return () => {};
     },
   };
-  const cleanup = apply(ctx, { rootPath: root, sessionMemory: true, consolidateEveryTurns: 2 });
+  const cleanup = apply(ctx, {
+    rootPath: root,
+    sessionMemory: true,
+    consolidateEveryTurns: 2,
+    consolidateDisposeMinTurns: 1,
+    consolidateDisposeMinChanges: 1,
+  });
   const isConsolidate = call => call.system.includes('merge persistent memory');
   try {
     let events = sampleEvents();
@@ -368,6 +405,82 @@ test('plugin apply consolidates every N turns and flushes on session/disposed', 
     listeners.get('session/disposed')(disposeSession);
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(calls.filter(isConsolidate).length, 2, 'session/disposed should flush pending consolidation');
+  } finally {
+    cleanup();
+  }
+});
+
+test('session/disposed respects minimum turn and change thresholds', async () => {
+  const root = tempRoot();
+  const tools = new Map();
+  const sections = [];
+  const listeners = new Map();
+  const { ctx: llmCtx, calls } = makeCtx([
+    options => options.system.includes('merge persistent memory') ? CONSOLIDATE_JSON : EXTRACT_JSON,
+  ]);
+  const ctx = {
+    get: name => llmCtx.get(name),
+    systemPrompt: {
+      getSectionOrder: () => 2300,
+      section(section) {
+        sections.push(section);
+        return () => {};
+      },
+    },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool);
+        return () => {};
+      },
+    },
+    on(eventName, listener) {
+      listeners.set(eventName, listener);
+      return () => {};
+    },
+  };
+  const cleanup = apply(ctx, {
+    rootPath: root,
+    sessionMemory: true,
+    consolidateEveryTurns: 5,
+    consolidateDisposeMinTurns: 2,
+    consolidateDisposeMinChanges: 2,
+  });
+  const isConsolidate = call => call.system.includes('merge persistent memory');
+  const makeSession = (id, events = sampleEvents()) => ({
+    header: { id, cwd: '/tmp/live', createdAt: Date.now() },
+    snapshotEvents: () => events,
+  });
+  try {
+    const sessionA = makeSession('threshold-session-a');
+    listeners.get('session/event')(sessionA, { type: 'turn/end', data: { turn: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 650));
+    listeners.get('session/disposed')(sessionA);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(calls.filter(isConsolidate).length, 0, 'single turn/change should not flush');
+
+    const sessionB = makeSession('threshold-session-b');
+    listeners.get('session/event')(sessionB, { type: 'turn/end', data: { turn: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 650));
+    listeners.get('session/disposed')(sessionB);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(calls.filter(isConsolidate).length, 1, 'second pending change should flush');
+
+    let eventsC = sampleEvents();
+    const sessionC = makeSession('threshold-session-c', eventsC);
+    listeners.get('session/event')(sessionC, { type: 'turn/end', data: { turn: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 650));
+    eventsC = [
+      ...eventsC,
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second turn' }] } },
+      { type: 'assistant/message', data: { turn: 2, message: { content: [{ type: 'text', text: 'Second reply' }] } } },
+      { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+    ];
+    sessionC.snapshotEvents = () => eventsC;
+    listeners.get('session/event')(sessionC, { type: 'turn/end', data: { turn: 2 } });
+    await new Promise(resolve => setTimeout(resolve, 650));
+    listeners.get('session/disposed')(sessionC);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(calls.filter(isConsolidate).length, 2, 'two-turn session should flush on dispose');
   } finally {
     cleanup();
   }

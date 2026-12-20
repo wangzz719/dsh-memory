@@ -112,7 +112,10 @@ function summarizeLiveSession(store, enhancer, session, seen, options = {}) {
   if (seen) seen.set(session, signature);
   store.writeSessionSummary(digest);
   store.consolidate();
-  return enhancer.scheduleExtract(digest, session, { forceConsolidate: options.forceConsolidate === true });
+  return enhancer.scheduleExtract(digest, session, {
+    disposeFlush: options.disposeFlush === true,
+    trigger: options.disposeFlush ? 'dispose' : 'turn',
+  });
 }
 
 function createTools(store, ctx, enhancer) {
@@ -305,14 +308,14 @@ function createTools(store, ctx, enhancer) {
             const errors = [];
             for (const digest of digests) {
               try {
-                await enhancer.extractSession(digest, session);
+                await enhancer.extractSession(digest, session, { trigger: 'ingest' });
                 extracted += 1;
               } catch (error) {
                 errors.push({ sessionId: digest.sessionId, error: error?.message || String(error) });
               }
             }
             let consolidated = null;
-            if (extracted > 0) consolidated = await enhancer.consolidateNow({ useLlm: true, session });
+            if (extracted > 0) consolidated = await enhancer.consolidateNow({ useLlm: true, session, trigger: 'ingest' });
             result.llm = {
               requested: true,
               extracted,
@@ -346,6 +349,7 @@ function createTools(store, ctx, enhancer) {
         const result = await enhancer.consolidateNow({
           useLlm: args.useLlm !== false,
           session: agentSession(ctx, exec),
+          trigger: 'manual',
         });
         return JSON.stringify(result, null, 2);
       },
@@ -481,7 +485,7 @@ export function apply(ctx, config = {}) {
     const disposeDisposed = ctx.on('session/disposed', (session) => {
       if (store.config.sessionMemory) {
         try {
-          const scheduled = summarizeLiveSession(store, enhancer, session, summarizedDigests, { forceConsolidate: true });
+          const scheduled = summarizeLiveSession(store, enhancer, session, summarizedDigests, { disposeFlush: true });
           if (!scheduled) enhancer.flushConsolidation(session);
         } catch (error) {
           store.recordError(`disposed summary: ${error?.message || error}`);
