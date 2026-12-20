@@ -10,7 +10,7 @@
 - 维护可检索的 `MEMORY.md` 登记簿、合并后的 `raw_memories.md`、归并知识，以及 `notes/` 下只追加的显式笔记。
 - 支持在 `imports/<name>/` 下导入外部记忆快照（含清单和校验和），并可通过 `memory_search` 检索。
 - 通过 `memory_recall` 从配置的 `knowledgeRoots` 召回结构化知识模式与案例；可选的 `proactiveRecall` 会在用户消息上注入精简卡片。卡片始终是完整条目或 `file:line` 指针，不会在条目中间截断。
-- 使用类 BM25 的行/上下文打分，支持中文二元组、路径名匹配、标题上下文、内存中的搜索缓存，以及按章节划分的摘要预算。
+- 使用类 BM25 的行/上下文打分，支持中文二元组、路径名与标题路径匹配、规范化标识符/trigram 匹配、结构化召回的 RRF 融合、内存中的搜索缓存，以及按章节划分的摘要预算。
 - 暴露 `memory_search`、`memory_recall`、`memory_read`、`memory_list`、`memory_status`、`memory_note`、`memory_forget`、`memory_ingest` 和 `memory_consolidate` 工具。
 
 ## 存储
@@ -60,9 +60,9 @@ node scripts/import-snapshot.mjs --name external \
 
 `memory_recall` 接受自由文本 `query`、`signals` 对象或 `key=value; key2=value2` 字符串（顶层额外键也会被视为信号）、精确条目 `id`、`limit` 和 `includeInactive`。若条目的 `status` / `state` / `状态` 包含非活跃值（默认：`retired`、`archived`、`deprecated`、`obsolete`、`失效`、`已归档`、`废弃`），除非 `includeInactive` 为 true，否则会被跳过。结果按结构化字段匹配和文本重叠排序，并包含匹配原因、完整且脱敏后的字段、精确的 `file:line`/`heading`/`endLine` 指针，以及渲染后的卡片。
 
-默认排除规则会把索引/日志/原始/模式/归档文件挡在知识索引之外（`log.md`、`index.md`、`schema/**`、`*-original.md`、`archives/**`、`log/**`）；可用 `knowledgeExclude` 覆盖。卡片默认跳过元数据字段（`type`、`source_*`、`evidence_*`、时间戳等），优先展示 `summary` / `match` / `signals` / `earlier_checks` 以及配置的 `cardFieldPriority` 字段，并把与查询匹配的字段排在前面。`minScore`（默认 `1.0`）用于过滤弱纯文本命中；结构化字段匹配的权重高于自由文本重叠。字段值的精确匹配也会计入得分，因此像 `cert-expiry` 这样的标识符查询无需作为 signal 传入也能命中。
+默认排除规则会把索引/日志/原始/模式/归档文件挡在知识索引之外（`log.md`、`index.md`、`schema/**`、`*-original.md`、`archives/**`、`log/**`）；可用 `knowledgeExclude` 覆盖。卡片默认跳过元数据字段（`type`、`source_*`、`evidence_*`、时间戳等），优先展示 `summary` / `match` / `signals` / `earlier_checks` 以及配置的 `cardFieldPriority` 字段，并把与查询匹配的字段排在前面。`minScore`（默认 `1.0`）用于过滤弱纯文本命中；结构化字段匹配的权重高于自由文本重叠。字段值的精确匹配也会计入得分，因此像 `cert-expiry` 这样的标识符查询无需作为 signal 传入也能命中。较长的 Markdown 条目会按标题路径（`A > B > C`）切块，结果通过 `chunk` 返回最佳块及其 `line`/`endLine`；规范化标识符可匹配标点变体（`ERR-UPSTREAM-TIMEOUT` 与 `ERR_UPSTREAM_TIMEOUT_502`），trigram 回退用于部分标识符和小拼写误差。结构化字段排名与文本排名会通过倒数排名融合（RRF）后再排序。
 
-卡片渲染遵循“整卡或指针”规则：完整卡片不截断字段值（密钥会脱敏），上限为 `cardMaxChars`；超出预算的卡片会变成紧凑指针，包含 `file:line` 和 `memory_recall({"id":"..."})` 回读指令。JSON 的 `fields` 对象始终携带完整且脱敏后的字段值，精确 `id` 查询会直接返回该条目。`memory_search` 结果包含 `path`、`line`、最近的 Markdown `heading` 以及脱敏后的行片段；可用 `memory_read` 并传入 `offset=line` 读取完整源文件。
+卡片渲染遵循“整卡或指针”规则：完整卡片不截断字段值（密钥会脱敏），上限为 `cardMaxChars`；超出预算的卡片会变成紧凑指针，包含 `file:line` 和 `memory_recall({"id":"..."})` 回读指令。JSON 的 `fields` 对象始终携带完整且脱敏后的字段值，精确 `id` 查询会直接返回该条目。`memory_search` 结果包含 `path`、`line`、最近的 Markdown `heading` 路径以及脱敏后的行片段；搜索会匹配标题路径上下文、规范化标识符和 trigram 近似拼写，跨行窗口不会跨越标题边界。可用 `memory_read` 并传入 `offset=line` 读取完整源文件。
 
 稳定的 system prompt 段落会告诉 agent 何时调用 `memory_recall`。如果启用 `proactiveRecall`（默认关闭），每轮第 1 步会计算一个紧凑的召回块（最多 `maxRecallCards` 张卡片，受 `recallMaxChars` 约束，并按 `proactiveRecallMinScore` 默认 2 过滤），再通过 `agent/pre-step` 作为独立的仅召回用户消息追加；它不会改变 runtime-context 快照，也不会重发记忆摘要。召回块按整卡装填；放不下的卡片会替换为紧凑指针，绝不会在卡片中间截断。同一会话中连续相同的召回块会被跳过。召回条目只是历史参考，不是当前任务的证据。
 
@@ -159,6 +159,6 @@ node scripts/compare-metrics.mjs --before before.jsonl --after after.jsonl
 
 ## 离线评测与守卫测试
 
-`npm run eval:recall` 运行 `eval/` 下的标注夹具（12 条结构化知识查询和 6 条记忆搜索查询），报告 `recall@1`、`recall@top`、MRR 以及注入块大小。`test/guards.test.mjs` 锁定工具 schema 字节稳定、静态提示词文本、注入预算、不切卡片、密钥脱敏、零网络客户端调用点以及主动召回反馈计数。`test/session-state.test.mjs` 和 `test/session-state-plugin.test.mjs` 覆盖确定性 journal、opt-in 注入、压缩后重新注入与指标记录。`test/eval.test.mjs` 确保评测保持在质量与预算阈值之上。
+`npm run eval:recall` 运行 `eval/` 下的标注夹具（16 条结构化知识查询和 10 条记忆搜索查询），报告 `recall@1`、`recall@top`、MRR 以及注入块大小。`test/guards.test.mjs` 锁定工具 schema 字节稳定、静态提示词文本、注入预算、不切卡片、密钥脱敏、零网络客户端调用点以及主动召回反馈计数。`test/retrieval.test.mjs` 覆盖标题路径切块、标识符/trigram 匹配与标题上下文搜索。`test/session-state.test.mjs` 和 `test/session-state-plugin.test.mjs` 覆盖确定性 journal、opt-in 注入、压缩后重新注入与指标记录。`test/eval.test.mjs` 确保评测保持在质量与预算阈值之上。
 
 未完成的后续事项记录在 [TODO.md](TODO.md)。

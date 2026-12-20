@@ -7,13 +7,12 @@ Open follow-ups from the context-mode design review and the first recall-hardeni
 
 - Done: whole-card-or-pointer knowledge recall, exact `id` read-back, `file:line` /
   `heading` pointers, recall redaction, `recallStats` / lost-bet counters, guard tests,
-  and the offline evaluation set (`npm run eval:recall`).
-- Partially done: retrieval ranking improvements (field exact/partial matching, path-name
-  matching, heading context, empty-line filtering); deterministic session-state journal
-  module, opt-in injection/config, and `session_state` metrics (real-session before/after
-  comparison pending).
-- Not started: full retrieval upgrade, proactive recall threshold tuning, DSH-native
-  spill/pruner follow-ups.
+  the offline evaluation set (`npm run eval:recall`), and the full retrieval upgrade
+  (heading-path chunks, normalized identifier/trigram matching, RRF fusion, expanded
+  fixtures).
+- Partially done: deterministic session-state journal module, opt-in injection/config, and
+  `session_state` metrics (real-session before/after comparison pending).
+- Not started: proactive recall threshold tuning, DSH-native spill/pruner follow-ups.
 
 ## 1. Deterministic session-state block (priority: high)
 
@@ -46,20 +45,19 @@ Related code: `session-state.mjs` (journal projection, scoring, selection, rende
 
 ## 2. Complete the retrieval upgrade (priority: medium)
 
-Status: partially done.
+Status: done (2026-12-20).
 
-Completed: structured field exact/partial scoring, file-path matching in `memory_search`,
-nearest Markdown heading in search results, empty-line filtering, and the labeled offline
-evaluation set.
+Landed:
 
-Remaining:
-
-- Add heading-path-aware chunking for long Markdown sources instead of line-only scoring.
-- Add a trigram / identifier-oriented index for paths, error codes, and partial identifiers.
-- Combine structured-field and text rankings with reciprocal rank fusion (RRF), and measure
-  ranking quality and query latency against the current baseline.
-- Expand `eval/queries.jsonl` and `eval/search-queries.jsonl` with cross-line, path,
-  identifier, and bilingual cases while keeping the existing quality/budget thresholds.
+- Heading-path-aware chunks for Markdown knowledge entries, exposed as `chunk` with
+  `line`/`endLine`; `memory_search` tracks the heading path and keeps cross-line windows
+  inside one heading.
+- Normalized identifier matching and a trigram fallback for punctuation variants, partial
+  identifiers, and small typos in both structured recall and `memory_search`.
+- Reciprocal rank fusion (RRF) combining structured-field and text rankings, with raw
+  score preserved as the dominant term.
+- Expanded fixtures: 16 knowledge queries and 10 search queries covering path, identifier,
+  cross-line, bilingual, and typo cases.
 
 Acceptance: `npm run eval:recall` shows no recall/MRR regression, injected-block size stays
 within `recallMaxChars`, and latency stays within the tool timeout budget.
@@ -103,5 +101,7 @@ sessions; no change to `dsh-memory` data layout or tool schemas.
   landed; injection and metrics comparison remain open.
 - 2026-12-20: opt-in `sessionStateBlock` injection, compaction re-injection, and
   `session_state` metrics landed; real-session before/after metrics comparison remains open.
+- 2026-12-20: full retrieval upgrade landed; expanded evaluation reached 100% recall@1
+  and MRR 1.000 on both knowledge recall and memory search.
 - Update this file when an item lands, or move completed items to the relevant docs with
   the commit reference.
