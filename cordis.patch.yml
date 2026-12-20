@@ -7,7 +7,10 @@
         autoSummarize: true
         llmExtract: true
         llmConsolidate: true
-        maxLlmInputChars: 80000
-        maxImportChars: 25000
+        consolidateEveryTurns: 5
+        llmTimeoutMs: 180000
+        maxLlmInputChars: 60000
+        maxImportChars: 6000
+        consolidateMaxTokens: 8192
         maxRecallCards: 3
         recallMaxChars: 2200

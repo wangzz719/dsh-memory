@@ -10,6 +10,16 @@
  */
 
 import { normalizeConsolidated, sanitizeText } from './memory.mjs';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
+const DEFAULT_SYNC_SCRIPT = fileURLToPath(new URL('./scripts/sync-memory.mjs', import.meta.url));
 
 const EXTRACT_SYSTEM = `You extract durable memory from one agent session transcript.
 Return ONLY valid JSON (no markdown fences) with this exact shape:
@@ -139,20 +149,8 @@ function buildConsolidatePrompt(input, config) {
     'Previous consolidated memory (JSON):',
     previous ? JSON.stringify(previous, null, 2) : '(none)',
     '',
-    'Imported external memory snapshots:',
-  ];
-  if (imports.length === 0) lines.push('(none)');
-  else {
-    for (const item of imports) {
-      lines.push(`### import ${item.name} (source: ${item.source || 'unknown'})`);
-      if (item.summary) lines.push('memory_summary.md excerpt:', item.summary, '');
-      if (item.registry) lines.push('MEMORY.md excerpt:', item.registry, '');
-    }
-  }
-  lines.push(
-    '',
     'Explicit user notes (newest first):',
-  );
+  ];
   const noteSlice = notes.slice(0, config.maxLlmNotes);
   if (noteSlice.length === 0) lines.push('(none)');
   else {
@@ -183,7 +181,25 @@ function buildConsolidatePrompt(input, config) {
       lines.push('');
     }
   }
+  lines.push('', 'Imported external memory snapshots:');
+  if (imports.length === 0) lines.push('(none)');
+  else {
+    for (const item of imports) {
+      lines.push(`### import ${item.name} (source: ${item.source || 'unknown'})`);
+      if (item.summary) lines.push('memory_summary.md excerpt:', item.summary, '');
+      if (item.registry) lines.push('MEMORY.md excerpt:', item.registry, '');
+    }
+  }
   return limitText(lines.join('\n'), config.maxLlmInputChars);
+}
+
+function consolidationFingerprint(input) {
+  const material = {
+    notes: input.notes.map(note => ({ file: note.file, kind: note.kind, date: note.date, content: note.content })),
+    summaries: input.summaries.map(summary => ({ sessionId: summary.sessionId, text: summary.text })),
+    imports: input.imports.map(item => ({ name: item.name, summary: item.summary, registry: item.registry })),
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(material)).digest('hex');
 }
 
 export function createMemoryEnhancer({ store, ctx, config = store.config }) {
@@ -193,6 +209,9 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
   let extractScheduled = false;
   let consolidateTimer = null;
   let consolidateSession = null;
+  let lastConsolidationFingerprint = null;
+  const pendingTurns = new Map();
+  let consolidateDirty = false;
   let chain = Promise.resolve();
 
   function getLlm() {
@@ -229,13 +248,44 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
     return defaultRoute();
   }
 
+  function resolveSyncScript() {
+    const configured = config.syncMemoryScript;
+    if (!configured) return DEFAULT_SYNC_SCRIPT;
+    if (configured === '~') return os.homedir();
+    if (configured.startsWith('~/')) return path.join(os.homedir(), configured.slice(2));
+    return path.resolve(configured);
+  }
+
+  async function runMemorySync(phase) {
+    if (!config.syncMemoryOnConsolidate) return null;
+    const script = resolveSyncScript();
+    if (!fs.existsSync(script)) throw new Error(`memory sync script not found: ${script}`);
+    const args = [script, '--root', store.config.rootPath];
+    if (phase === 'before') args.push('--pull-only');
+    try {
+      const result = await execFileAsync(process.execPath, args, {
+        timeout: 120000,
+        maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      });
+      return { ok: true, stdout: result.stdout };
+    } catch (error) {
+      const stderr = error?.stderr ? String(error.stderr).trim() : '';
+      throw new Error(`${phase} sync failed: ${error?.message || String(error)}${stderr ? ` | ${stderr}` : ''}`);
+    }
+  }
+
   async function callModel({ route, system, userText, maxTokens, timeoutMs }) {
     const llm = getLlm();
     if (!llm || typeof llm.stream !== 'function') throw new Error('LLM service is unavailable');
     if (!route?.provider || !route?.model) throw new Error('no provider/model configured for memory model call');
     const controller = new AbortController();
     activeControllers.add(controller);
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
       const stream = llm.stream({
         provider: route.provider,
@@ -263,6 +313,9 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
       const output = text.length > 0 ? text : blockText;
       if (!output.trim()) throw new Error('model returned empty text');
       return output;
+    } catch (error) {
+      if (timedOut) throw new Error(`model call timed out after ${timeoutMs}ms`);
+      throw error;
     } finally {
       clearTimeout(timer);
       activeControllers.delete(controller);
@@ -307,7 +360,21 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
     const route = resolveRoute('consolidate', session);
     const model = route ? `${route.provider}/${route.model}` : '';
     try {
+      if (config.syncMemoryOnConsolidate) {
+        try {
+          await runMemorySync('before');
+        } catch (error) {
+          throw new Error(`memory sync before consolidate failed: ${error?.message || String(error)}`);
+        }
+      }
       const input = store.consolidationInput();
+      const fingerprint = consolidationFingerprint(input);
+      if (fingerprint === lastConsolidationFingerprint) {
+        const stats = store.consolidate();
+        consolidateDirty = false;
+        pendingTurns.clear();
+        return { ok: true, llm: false, skipped: true, reason: 'no new notes or session summaries', ...stats };
+      }
       const raw = await callModel({
         route,
         system: CONSOLIDATE_SYSTEM,
@@ -327,8 +394,20 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
       }
       store.saveConsolidated(normalized);
       const stats = store.consolidate();
+      lastConsolidationFingerprint = fingerprint;
+      consolidateDirty = false;
+      pendingTurns.clear();
       store.recordLlm('consolidate', { at: new Date().toISOString(), ok: true, model });
-      return { ok: true, llm: true, model, ...stats };
+      let syncError = null;
+      if (config.syncMemoryOnConsolidate) {
+        try {
+          await runMemorySync('after');
+        } catch (error) {
+          syncError = error?.message || String(error);
+          store.recordError(`consolidate: ${syncError}`);
+        }
+      }
+      return { ok: true, llm: true, model, ...(syncError ? { syncError } : {}), ...stats };
     } catch (error) {
       const message = error?.message || String(error);
       store.recordLlm('consolidate', { at: new Date().toISOString(), ok: false, model, error: message });
@@ -348,9 +427,14 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
     return run;
   }
 
-  function scheduleExtract(digest, session) {
+  function scheduleExtract(digest, session, options = {}) {
     if (closed || !config.llmExtract || !getLlm()) return false;
-    pendingExtract.set(digest.sessionId, { digest, session });
+    const existing = pendingExtract.get(digest.sessionId);
+    pendingExtract.set(digest.sessionId, {
+      digest,
+      session,
+      forceConsolidate: Boolean(options.forceConsolidate || existing?.forceConsolidate),
+    });
     if (extractScheduled) return true;
     extractScheduled = true;
     enqueue(async () => {
@@ -364,14 +448,39 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
       for (const item of items) {
         try {
           await extractSession(item.digest, item.session);
+          item.extracted = true;
           extracted += 1;
         } catch {
           // extractSession already recorded the error.
         }
       }
-      if (extracted > 0 && config.llmConsolidate) {
-        await consolidateNow({ useLlm: true, session: items.at(-1)?.session ?? null });
+      if (config.llmConsolidate) {
+        let shouldConsolidate = false;
+        if (extracted > 0) {
+          consolidateDirty = true;
+          for (const item of items) {
+            if (!item.extracted) continue;
+            const sessionId = item.digest.sessionId;
+            const count = (pendingTurns.get(sessionId) || 0) + 1;
+            pendingTurns.set(sessionId, count);
+            if (count >= config.consolidateEveryTurns) shouldConsolidate = true;
+            if (item.forceConsolidate) shouldConsolidate = true;
+          }
+        }
+        if (items.some(item => item.forceConsolidate) && consolidateDirty) shouldConsolidate = true;
+        if (shouldConsolidate) {
+          await consolidateNow({ useLlm: true, session: items.at(-1)?.session ?? null });
+        }
       }
+    }).catch(() => {});
+    return true;
+  }
+
+  function flushConsolidation(session = null) {
+    if (closed || !config.llmConsolidate || !consolidateDirty) return false;
+    enqueue(async () => {
+      if (!consolidateDirty) return;
+      await consolidateNow({ useLlm: true, session });
     }).catch(() => {});
     return true;
   }
@@ -396,7 +505,7 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
       extractRoute: resolveRoute('extract', null),
       consolidationRoute: resolveRoute('consolidate', null),
       pendingExtract: pendingExtract.size,
-      pendingConsolidate: Boolean(consolidateTimer),
+      pendingConsolidate: Boolean(consolidateTimer) || consolidateDirty,
       last: base.llm || null,
     };
   }
@@ -421,6 +530,7 @@ export function createMemoryEnhancer({ store, ctx, config = store.config }) {
     consolidateNow,
     scheduleExtract,
     scheduleConsolidate,
+    flushConsolidation,
     status,
     close,
     resolveRoute,

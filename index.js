@@ -64,15 +64,41 @@ function lastUserMessageText(messages) {
   return '';
 }
 
-function summarizeLiveSession(store, enhancer, session, seen) {
-  if (!store.config.autoSummarize) return;
+function queryTokens(text) {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = new Set();
+  for (const word of lower.match(/[a-z0-9_./:-]+/g) || []) tokens.add(word);
+  for (const run of lower.match(/[\u4e00-\u9fff]+/g) || []) {
+    for (let index = 0; index < run.length; index += 1) {
+      tokens.add(run[index]);
+      if (index + 1 < run.length) tokens.add(run.slice(index, index + 2));
+    }
+  }
+  return tokens;
+}
+
+function isRepeatQuery(previous, next) {
+  const left = String(previous ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const right = String(next ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const leftTokens = queryTokens(left);
+  const rightTokens = queryTokens(right);
+  if (leftTokens.size < 2 || rightTokens.size < 2) return false;
+  let overlap = 0;
+  for (const token of leftTokens) if (rightTokens.has(token)) overlap += 1;
+  return overlap / Math.min(leftTokens.size, rightTokens.size) >= 0.6;
+}
+
+function summarizeLiveSession(store, enhancer, session, seen, options = {}) {
+  if (!store.config.autoSummarize) return false;
   const header = session?.header;
-  if (!header?.cwd) return;
-  if (header.origin === 'subagent' || header.origin === 'side' || (header.delegationDepth ?? 0) > 0) return;
+  if (!header?.cwd) return false;
+  if (header.origin === 'subagent' || header.origin === 'side' || (header.delegationDepth ?? 0) > 0) return false;
   if (store.config.excludeWorkspaces.some(root => {
     const resolved = path.resolve(header.cwd);
     return resolved === root || resolved.startsWith(root + path.sep);
-  })) return;
+  })) return false;
   let events;
   try {
     events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : [];
@@ -80,13 +106,13 @@ function summarizeLiveSession(store, enhancer, session, seen) {
     events = [];
   }
   const digest = digestEvents(header.id, header, events, store.config);
-  if (digest.userRequests.length === 0) return;
+  if (digest.userRequests.length === 0) return false;
   const signature = `${events.length}:${digest.turns}:${digest.userRequests.length}:${digest.assistantOutcomes.length}`;
-  if (seen && seen.get(session) === signature) return;
+  if (seen && seen.get(session) === signature) return false;
   if (seen) seen.set(session, signature);
   store.writeSessionSummary(digest);
   store.consolidate();
-  enhancer.scheduleExtract(digest, session);
+  return enhancer.scheduleExtract(digest, session, { forceConsolidate: options.forceConsolidate === true });
 }
 
 function createTools(store, ctx, enhancer) {
@@ -115,11 +141,12 @@ function createTools(store, ctx, enhancer) {
     {
       name: 'memory_recall',
       host: 'independent',
-      description: 'Recall structured knowledge entries from configured knowledgeRoots by free-text query and/or structured signals. Returns ranked entries with matched reasons, fields, file paths, and cards.',
+      description: 'Recall structured knowledge entries from configured knowledgeRoots by free-text query and/or structured signals, or by exact id. Returns ranked entries with matched reasons, complete redacted fields, file:line pointers, and whole cards (oversized cards fall back to a pointer).',
       parameters: {
         type: 'object',
         additionalProperties: true,
         properties: {
+          id: { type: 'string', description: 'Exact entry id; returns that entry with complete fields and card.' },
           query: { type: 'string', description: 'Free-text description of the current task or question.' },
           signals: {
             anyOf: [{ type: 'object', additionalProperties: true }, { type: 'string' }],
@@ -333,6 +360,7 @@ export function apply(ctx, config = {}) {
   const enhancer = createMemoryEnhancer({ store, ctx });
   const cleanups = [];
   const lastInjectedRecall = new Map();
+  const lastPromptState = new Map();
   const summaryContextBySession = new Map();
   const summarizedDigests = new WeakMap();
 
@@ -403,17 +431,37 @@ export function apply(ctx, config = {}) {
         const text = lastUserMessageText(payload.messages);
         if (!text.trim()) return decision;
         try {
-          const { block } = store.buildRecallBlock({
+          const previous = lastPromptState.get(sessionId);
+          if (previous?.injected && previous.query && isRepeatQuery(previous.query, text)) {
+            store.recordRecallFeedback('repeatAskAfterRecall');
+          }
+          const blockInfo = store.buildRecallBlock({
             query: text.slice(0, 4000),
             limit: store.config.maxRecallCards,
             minScore: store.config.proactiveRecallMinScore,
           });
+          const { block } = blockInfo;
           if (!block) {
             lastInjectedRecall.delete(sessionId);
+            lastPromptState.set(sessionId, { query: text, injected: false });
+            store.recordProactiveSkip('noMatch');
             return decision;
           }
-          if (lastInjectedRecall.get(sessionId) === block) return decision;
+          if (lastInjectedRecall.get(sessionId) === block) {
+            lastPromptState.set(sessionId, { query: text, injected: true });
+            store.recordProactiveSkip('deduped');
+            return decision;
+          }
           lastInjectedRecall.set(sessionId, block);
+          lastPromptState.set(sessionId, { query: text, injected: true });
+          const shownIds = [...new Set([
+            ...(blockInfo.includedIds || []),
+            ...(blockInfo.pointerIds || []),
+          ])];
+          const recalledIds = shownIds.length
+            ? shownIds
+            : [...new Set((blockInfo.result?.results || []).map(item => item.id))];
+          store.recordProactiveRecall({ sessionId, query: text, ids: recalledIds });
           const message = createUserMessage({
             source: { kind: 'memory-recall', form: 'recall' },
             content: [{
@@ -433,13 +481,15 @@ export function apply(ctx, config = {}) {
     const disposeDisposed = ctx.on('session/disposed', (session) => {
       if (store.config.sessionMemory) {
         try {
-          summarizeLiveSession(store, enhancer, session, summarizedDigests);
+          const scheduled = summarizeLiveSession(store, enhancer, session, summarizedDigests, { forceConsolidate: true });
+          if (!scheduled) enhancer.flushConsolidation(session);
         } catch (error) {
           store.recordError(`disposed summary: ${error?.message || error}`);
         }
       }
       if (session?.header?.id) {
         lastInjectedRecall.delete(session.header.id);
+        lastPromptState.delete(session.header.id);
         summaryContextBySession.delete(session.header.id);
       }
     });

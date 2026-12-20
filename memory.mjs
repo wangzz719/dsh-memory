@@ -153,6 +153,9 @@ export function resolveMemoryConfig(input = {}) {
     autoSummarize: raw.sessionMemory !== false && raw.autoSummarize !== false,
     llmExtract: raw.llmExtract !== false,
     llmConsolidate: raw.llmConsolidate !== false,
+    consolidateEveryTurns: positiveInt(raw.consolidateEveryTurns, 5, 1, 1000, 'consolidateEveryTurns'),
+    syncMemoryOnConsolidate: raw.syncMemoryOnConsolidate === true,
+    syncMemoryScript: typeof raw.syncMemoryScript === 'string' ? raw.syncMemoryScript.trim() : '',
     extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
     extractModel: typeof raw.extractModel === 'string' ? raw.extractModel.trim() : '',
     consolidationProvider: typeof raw.consolidationProvider === 'string' ? raw.consolidationProvider.trim() : '',
@@ -168,6 +171,7 @@ export function resolveMemoryConfig(input = {}) {
     recallEnabled: raw.recallEnabled !== false,
     maxRecallCards: positiveInt(raw.maxRecallCards, 3, 1, 10, 'maxRecallCards'),
     recallMaxChars: positiveInt(raw.recallMaxChars, 2200, 400, 20000, 'recallMaxChars'),
+    cardMaxChars: positiveInt(raw.cardMaxChars, 4000, 400, 20000, 'cardMaxChars'),
     proactiveRecall: raw.proactiveRecall === true,
     minScore: nonNegativeNumber(raw.minScore, 1, 'minScore'),
     proactiveRecallMinScore: nonNegativeNumber(raw.proactiveRecallMinScore, 2, 'proactiveRecallMinScore'),
@@ -260,13 +264,23 @@ function truncateKeepingLines(text, maxChars, extraPatterns = []) {
 
 function truncateMiddle(text, maxChars) {
   if (text.length <= maxChars) return text;
-  const markerBase = '\n… chars truncated; search MEMORY.md for full details …\n';
-  const available = Math.max(0, maxChars - markerBase.length);
-  const head = Math.floor(available * 0.65);
-  const tail = available - head;
-  const omitted = Math.max(0, text.length - head - tail);
-  const marker = `\n…${omitted} chars truncated; search MEMORY.md for full details…\n`;
-  return `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
+  let marker = '';
+  let head = 0;
+  let tail = 0;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const available = Math.max(0, maxChars - marker.length);
+    head = Math.floor(available * 0.65);
+    tail = available - head;
+    const omitted = Math.max(0, text.length - head - tail);
+    const next = `\n…${omitted} chars truncated; search MEMORY.md for full details…\n`;
+    if (next.length === marker.length) {
+      marker = next;
+      break;
+    }
+    marker = next;
+  }
+  const result = `${text.slice(0, head)}${marker}${text.slice(text.length - tail)}`;
+  return result.length <= maxChars ? result : result.slice(0, maxChars);
 }
 
 function extractText(content) {
@@ -520,6 +534,7 @@ function tokenizeSearchText(text) {
 }
 
 const RECALL_RESERVED_KEYS = new Set([
+  'id',
   'query',
   'signals',
   'filter',
@@ -642,7 +657,13 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
       files.push(file);
       const base = path.basename(file, '.md');
       const { meta, body } = parseFrontmatter(text);
-      const heading = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() || meta.title || base;
+      const bodyStartLine = text.slice(0, text.length - body.length).split(/\r?\n/).length;
+      const totalLines = text.split(/\r?\n/).length;
+      const headingMatch = /^#\s+(.+)$/m.exec(body);
+      const heading = headingMatch?.[1]?.trim() || meta.title || base;
+      const headingLine = headingMatch
+        ? bodyStartLine + body.slice(0, headingMatch.index).split(/\r?\n/).length - 1
+        : bodyStartLine;
       const explicitId = meta.id || meta.case_id || meta.slug;
       const sections = [];
       let sectionMatch;
@@ -652,11 +673,13 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
         const start = sectionMatch.index + sectionMatch[0].length;
         const next = /^##\s+/m.exec(body.slice(start));
         const section = (next ? body.slice(start, start + next.index) : body.slice(start)).trim();
+        const lineInBody = body.slice(0, sectionMatch.index).split(/\r?\n/).length;
         sections.push({
           title,
           section,
           fields: parseStructuredFields(section),
-          line: body.slice(0, sectionMatch.index).split(/\r?\n/).length + 1,
+          line: bodyStartLine + lineInBody - 1,
+          endLine: bodyStartLine + lineInBody - 1 + Math.max(0, section.split(/\r?\n/).length - 1),
         });
       }
       const structuredSections = sections.filter(section => Object.keys(section.fields).length > 0);
@@ -672,11 +695,13 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
         entries.push({
           id: explicitId || base,
           title: heading,
+          heading,
           status,
           fields,
-          excerpt: collapse(summary, 420),
+          excerpt: summary.replace(/\s+/g, ' ').trim(),
           file,
-          line: 1,
+          line: headingLine,
+          endLine: totalLines,
           text: `${heading}\n${body}`.toLowerCase(),
         });
         continue;
@@ -686,11 +711,13 @@ function scanKnowledge(roots, excludePatterns = DEFAULT_KNOWLEDGE_EXCLUDE) {
         entries.push({
           id: section.title,
           title: section.title,
+          heading: section.title,
           status,
           fields: section.fields,
           excerpt: Object.keys(section.fields).length > 0 ? '' : collapse(section.section, 420),
           file,
           line: section.line,
+          endLine: section.endLine,
           text: `${section.title}\n${section.section}`.toLowerCase(),
         });
       }
@@ -759,6 +786,22 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
       score += Math.min(4, tokenHits * 0.5) / lengthFactor;
       matched.push(`text=${tokenHits}`);
     }
+    let fieldExact = 0;
+    let fieldPartial = 0;
+    for (const [key, values] of Object.entries(entry.fields)) {
+      if (key === 'id' || key === 'title' || key === 'tags') continue;
+      for (const value of values) {
+        const loweredValue = String(value).toLowerCase();
+        for (const token of queryTokens) {
+          if (loweredValue === token) fieldExact += 1;
+          else if (token.length >= 4 && loweredValue.includes(token)) fieldPartial += 1;
+        }
+      }
+    }
+    if (fieldExact || fieldPartial) {
+      score += Math.min(4, fieldExact * 0.75 + fieldPartial * 0.2);
+      matched.push(`fields=${Math.min(fieldExact + fieldPartial, 9)}`);
+    }
     const titleLower = `${entry.id} ${entry.title}`.toLowerCase();
     const titleHits = queryTokens.filter(token => titleLower.includes(token)).length;
     if (titleHits) {
@@ -769,8 +812,18 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
   return { score, matched: dedupeStrings(matched) };
 }
 
-function renderKnowledgeCard(entry, config = resolveMemoryConfig()) {
-  const lines = [`### ${entry.id}${entry.title && entry.title !== entry.id ? ` — ${entry.title}` : ''}${entry.status ? ` [${entry.status}]` : ''}`, ''];
+function renderKnowledgeCard(entry, config = resolveMemoryConfig(), options = {}) {
+  const header = `### ${entry.id}${entry.title && entry.title !== entry.id ? ` — ${entry.title}` : ''}${entry.status ? ` [${entry.status}]` : ''}`;
+  const fileLine = `${entry.file}${entry.line > 1 ? `:${entry.line}` : ''}`;
+  if (options.compact) {
+    return [
+      header,
+      '',
+      `- file: ${fileLine}`,
+      `- read: open ${fileLine} with the read tool, or call memory_recall({"id":"${entry.id}"}) for the full entry.`,
+    ].join('\n');
+  }
+  const lines = [header, ''];
   const excluded = compilePatternList(config.cardExcludeFields.map(key => String(key).trim().toLowerCase()));
   const priority = new Map(config.cardFieldPriority.map((key, index) => [normalizeFieldKey(key), index]));
   const matchedKeys = new Set();
@@ -792,18 +845,18 @@ function renderKnowledgeCard(entry, config = resolveMemoryConfig()) {
     return 1000;
   };
   fieldEntries.sort((left, right) => rank(left) - rank(right));
-  if (entry.excerpt) lines.push(`- summary: ${entry.excerpt}`);
-  let shown = 0;
+  if (entry.excerpt) lines.push(`- summary: ${collapse(entry.excerpt, undefined, config.redactPatterns)}`);
   for (const [key, values] of fieldEntries) {
-    if (shown >= 12) break;
-    lines.push(`- ${key}: ${collapse(values.join(', '), 300)}`);
-    shown += 1;
+    lines.push(`- ${key}: ${collapse(values.join(', '), undefined, config.redactPatterns)}`);
   }
-  lines.push(`- file: ${entry.file}${entry.line > 1 ? `:${entry.line}` : ''}`);
-  return lines.join('\n');
+  lines.push(`- file: ${fileLine}`);
+  const card = lines.join('\n');
+  if (!options.ignoreMax && card.length > config.cardMaxChars) return renderKnowledgeCard(entry, config, { compact: true });
+  return card;
 }
 
 function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) {
+  const exactId = typeof input.id === 'string' ? input.id.trim() : '';
   const queryText = typeof input.query === 'string' ? input.query : '';
   const querySignals = extractQuerySignals(input);
   const rawQueryTokens = tokenizeSearchText(queryText);
@@ -822,7 +875,10 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
   const results = [];
   for (const entry of knowledge.entries) {
     if (!includeInactive && isInactiveStatus(entry.status, config)) continue;
-    const { score, matched } = scoreKnowledgeEntry(entry, querySignals, queryTokens);
+    if (exactId && entry.id.toLowerCase() !== exactId.toLowerCase()) continue;
+    const { score, matched } = exactId
+      ? { score: 100, matched: [`id=${entry.id}`] }
+      : scoreKnowledgeEntry(entry, querySignals, queryTokens);
     if (score > 0 && score >= minScore) results.push({ ...entry, score, matched });
   }
   results.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
@@ -837,9 +893,14 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
       status: entry.status,
       score: Number(entry.score.toFixed(2)),
       matched: entry.matched,
-      fields: entry.fields,
+      fields: Object.fromEntries(Object.entries(entry.fields).map(([key, values]) => [
+        key,
+        values.map(value => collapse(value, undefined, config.redactPatterns)),
+      ])),
       file: entry.file,
       line: entry.line,
+      endLine: entry.endLine,
+      heading: entry.heading || entry.title,
       card: renderKnowledgeCard(entry, config),
     })),
     total: results.length,
@@ -1102,12 +1163,62 @@ export function createMemoryStore(inputConfig = {}) {
           lastConsolidatedAt: parsed.lastConsolidatedAt || null,
           llm: parsed.llm && typeof parsed.llm === 'object' ? parsed.llm : null,
           recall: parsed.recall && typeof parsed.recall === 'object' ? parsed.recall : null,
+          recallStats: normalizeRecallStats(parsed.recallStats),
         };
       }
     } catch {
       // Missing or corrupt state is rebuilt below.
     }
-    return { version: 1, sessions: {}, lastConsolidatedAt: null, llm: null, recall: null };
+    return { version: 1, sessions: {}, lastConsolidatedAt: null, llm: null, recall: null, recallStats: normalizeRecallStats(null) };
+  }
+
+  function normalizeRecallStats(value) {
+    const raw = value && typeof value === 'object' ? value : {};
+    const count = key => Number.isFinite(raw[key]) && raw[key] >= 0 ? Math.floor(raw[key]) : 0;
+    return {
+      proactiveInjected: count('proactiveInjected'),
+      proactiveSkipped: count('proactiveSkipped'),
+      proactiveDeduped: count('proactiveDeduped'),
+      toolRecalls: count('toolRecalls'),
+      repeatAskAfterRecall: count('repeatAskAfterRecall'),
+      lastInjected: raw.lastInjected && typeof raw.lastInjected === 'object' ? raw.lastInjected : null,
+    };
+  }
+
+  function updateRecallStats(mutator) {
+    const state = loadState();
+    state.recallStats = normalizeRecallStats(state.recallStats);
+    mutator(state.recallStats);
+    saveState(state);
+    return state.recallStats;
+  }
+
+  function recordProactiveRecall(input = {}) {
+    const query = typeof input.query === 'string' ? input.query : '';
+    const ids = Array.isArray(input.ids) ? input.ids.map(String) : [];
+    return updateRecallStats(stats => {
+      stats.proactiveInjected += 1;
+      stats.lastInjected = {
+        at: new Date().toISOString(),
+        sessionId: typeof input.sessionId === 'string' ? input.sessionId : '',
+        ids,
+        queryHash: crypto.createHash('sha256').update(query).digest('hex').slice(0, 16),
+        queryChars: query.length,
+      };
+    });
+  }
+
+  function recordProactiveSkip(kind = '') {
+    return updateRecallStats(stats => {
+      if (kind === 'deduped') stats.proactiveDeduped += 1;
+      else stats.proactiveSkipped += 1;
+    });
+  }
+
+  function recordRecallFeedback(kind = 'repeatAskAfterRecall') {
+    return updateRecallStats(stats => {
+      if (kind === 'repeatAskAfterRecall') stats.repeatAskAfterRecall += 1;
+    });
   }
 
   function saveState(state) {
@@ -1559,6 +1670,8 @@ export function createMemoryStore(inputConfig = {}) {
       searchCacheFiles: searchCache.size,
       llmExtract: config.llmExtract,
       llmConsolidate: config.llmConsolidate,
+      consolidateEveryTurns: config.consolidateEveryTurns,
+      syncMemoryOnConsolidate: config.syncMemoryOnConsolidate,
       extractRoute: config.extractProvider && config.extractModel
         ? { provider: config.extractProvider, model: config.extractModel }
         : null,
@@ -1583,6 +1696,7 @@ export function createMemoryStore(inputConfig = {}) {
       })),
       llm: state.llm || null,
       lastRecall: state.recall || null,
+      recallStats: state.recallStats || null,
       lastConsolidatedAt: state.lastConsolidatedAt,
       files: {
         summary: paths.summary,
@@ -1789,14 +1903,17 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function recordRecall(result) {
-    if (!result || !result.results?.length) return;
     const state = loadState();
-    state.recall = {
-      at: new Date().toISOString(),
-      query: result.query || '',
-      signals: result.signals || {},
-      results: result.results.map(item => item.id),
-    };
+    if (result?.results?.length) {
+      state.recall = {
+        at: new Date().toISOString(),
+        query: result.query || '',
+        signals: result.signals || {},
+        results: result.results.map(item => item.id),
+      };
+    }
+    state.recallStats = normalizeRecallStats(state.recallStats);
+    state.recallStats.toolRecalls += 1;
     saveState(state);
   }
 
@@ -1810,13 +1927,39 @@ export function createMemoryStore(inputConfig = {}) {
   }
 
   function buildRecallBlock(input = {}) {
-    const result = recall(input);
+    if (!config.recallEnabled) {
+      return {
+        block: '',
+        result: { ok: true, disabled: true, query: input.query || '', signals: {}, results: [], total: 0, filesScanned: 0 },
+        includedIds: [],
+        pointerIds: [],
+      };
+    }
+    const result = recallKnowledge(getKnowledgeIndex(), input, config);
     const max = Math.min(config.maxRecallCards, 10);
-    const cards = result.results.slice(0, max).map(item => item.card);
-    if (!cards.length) return { block: '', result };
-    let block = cards.join('\n\n');
-    if (block.length > config.recallMaxChars) block = `${block.slice(0, Math.max(0, config.recallMaxChars - 1))}…`;
-    return { block, result };
+    const cards = [];
+    const includedIds = [];
+    const pointerIds = [];
+    let length = 0;
+    for (const item of result.results.slice(0, max)) {
+      const separator = cards.length ? 2 : 0;
+      const full = renderKnowledgeCard(item, config, { ignoreMax: true });
+      if (length + separator + full.length <= config.recallMaxChars) {
+        cards.push(full);
+        length += separator + full.length;
+        includedIds.push(item.id);
+        continue;
+      }
+      const pointer = renderKnowledgeCard(item, config, { compact: true });
+      if (length + separator + pointer.length <= config.recallMaxChars) {
+        cards.push(pointer);
+        length += separator + pointer.length;
+        pointerIds.push(item.id);
+        continue;
+      }
+      break;
+    }
+    return { block: cards.join('\n\n'), result, includedIds, pointerIds };
   }
 
   function archiveNote(input = {}) {
@@ -1968,7 +2111,7 @@ export function createMemoryStore(inputConfig = {}) {
       const hits = subTokens.filter(token => tokenSet.has(token)).length;
       return hits / subTokens.length >= 0.5;
     };
-    const pathWeight = rel => rel === 'MEMORY.md' ? 3 : rel.startsWith('rollout_summaries/') ? 2 : rel.startsWith('notes/') ? 2 : 1;
+    const pathWeight = rel => rel.startsWith('notes/') ? 3 : rel.startsWith('rollout_summaries/') ? 3 : rel === 'MEMORY.md' ? 2 : 1;
     const documents = [];
     let totalLines = 0;
     let totalTokens = 0;
@@ -1988,10 +2131,13 @@ export function createMemoryStore(inputConfig = {}) {
         } catch {
           continue;
         }
+        let heading = '';
         const lines = raw.split(/\r?\n/).map((text, index) => {
           const lower = text.toLowerCase();
           const tokens = tokenizeSearchText(text);
-          return { number: index + 1, text, lower, tokens, tokenSet: new Set(tokens) };
+          const headingMatch = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(text);
+          if (headingMatch) heading = headingMatch[1].trim();
+          return { number: index + 1, text, lower, tokens, tokenSet: new Set(tokens), heading };
         });
         cached = { mtimeMs: stat.mtimeMs, size: stat.size, lines };
         searchCache.set(file.rel, cached);
@@ -2000,8 +2146,24 @@ export function createMemoryStore(inputConfig = {}) {
       totalLines += lines.length;
       for (const line of lines) totalTokens += line.tokens.length;
       const candidates = [];
+      const pathLower = file.rel.toLowerCase();
+      const pathTerms = terms.filter(term => pathLower.includes(term));
+      if (pathTerms.length > 0 && pathTerms.length / terms.length >= 0.6) {
+        const contentLine = lines.find(item => item.text.trim() && !/^---\s*$/.test(item.text) && !/^[a-z_]+:\s/i.test(item.text)) || lines.find(item => item.text.trim());
+        if (contentLine) {
+          candidates.push({
+            line: contentLine,
+            matched: pathTerms,
+            crossLine: false,
+            windowText: pathLower,
+            windowTokens: tokenizeSearchText(pathLower),
+            pathMatch: true,
+          });
+        }
+      }
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
+        if (!line.text.trim()) continue;
         let matched = terms.filter(term => termMatches(term, line.lower, line.tokenSet));
         let crossLine = false;
         let windowText = line.lower;
@@ -2057,6 +2219,7 @@ export function createMemoryStore(inputConfig = {}) {
           text: collapse(line.text, 240, config.redactPatterns),
           score: Number(score.toFixed(3)),
           matched,
+          ...line.heading ? { heading: line.heading } : {},
           ...crossLine ? { crossLine: true, context: collapse(contextLines.map(item => item.text).join(' '), 320, config.redactPatterns) } : {},
         });
       }
@@ -2222,6 +2385,9 @@ export function createMemoryStore(inputConfig = {}) {
     search,
     recall,
     buildRecallBlock,
+    recordProactiveRecall,
+    recordProactiveSkip,
+    recordRecallFeedback,
     archiveNote,
     read,
     list,

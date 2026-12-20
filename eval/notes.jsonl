@@ -1,0 +1,4 @@
+{"title":"deploy-capacity","kind":"fact","text":"发布窗口前容量不足，任务执行失败，需要先做容量预检。"}
+{"title":"retry-storm","kind":"fact","text":"Nginx 重试风暴会放大上游 timeout，先检查重试配置。"}
+{"title":"cdn-cert","kind":"fact","text":"CDN 证书过期会导致 5xx，需要提前续期。"}
+{"title":"deploy-rollback","kind":"decision","text":"发布失败时优先回滚到上一稳定版本。"}

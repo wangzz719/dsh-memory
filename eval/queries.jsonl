@@ -1,0 +1,12 @@
+{"id":"q01","query":"Nginx upstream timeout after capacity change","expected":["case-nginx-timeout"]}
+{"id":"q02","query":"容量变更后 Nginx 上游超时","expected":["case-nginx-timeout"]}
+{"id":"q03","query":"timeout","signals":{"component":"nginx","symptom":"timeout"},"expected":["case-nginx-timeout"]}
+{"id":"q04","query":"CDN certificate expiry 5xx","expected":["case-cdn-cert"]}
+{"id":"q05","query":"cdn cert","expected":["case-cdn-cert"]}
+{"id":"q06","query":"DP-001 capacity precheck","expected":["DP-001-capacity-precheck"]}
+{"id":"q07","query":"retry storm timeout nginx","expected":["DP-002-retry-storm"]}
+{"id":"q08","query":"","signals":{"topic":"retry","error":"timeout"},"expected":["DP-002-retry-storm"]}
+{"id":"q09","query":"部署演练前容量预检","expected":["DP-001-capacity-precheck"]}
+{"id":"q10","query":"cert-expiry","expected":["case-cdn-cert"]}
+{"id":"q11","query":"capacity drill saturation","expected":["DP-001-capacity-precheck"]}
+{"id":"q12","query":"long diagnostic reference","expected":["case-long-diagnostic"]}
