@@ -82,6 +82,23 @@ test('memory prompt is static across sessions and contains no dynamic session fi
   assert.equal(other.renderPrompt(), first);
 });
 
+test('memory prompt puts skill and tool discovery before memory lookup', () => {
+  const root = tempRoot();
+  const store = createMemoryStore({ rootPath: path.join(root, 'memory') });
+  store.init();
+  const prompt = store.renderPrompt();
+  const skillEntry = prompt.indexOf('1. Confirm available skills and tool entry points first');
+  const conventions = prompt.indexOf('2. Read project conventions');
+  const memoryLookup = prompt.indexOf('3. Use memory only to fill in tool paths and historical context');
+  const execute = prompt.indexOf('4. Execute the task.');
+  assert.ok(skillEntry >= 0, 'prompt names skill and tool entry confirmation first');
+  assert.ok(conventions > skillEntry, 'project conventions follow tool entry confirmation');
+  assert.ok(memoryLookup > conventions, 'memory lookup follows project conventions');
+  assert.ok(execute > memoryLookup, 'task execution follows memory lookup');
+  assert.match(prompt, /memory never replaces tool discovery/);
+  assert.match(prompt, /Quick memory pass \(after steps 1-2 above\):/);
+});
+
 test('metrics recording does not alter prompts, context, summary, or search results', () => {
   const root = tempRoot();
   const memoryRoot = path.join(root, 'memory');
