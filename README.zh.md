@@ -73,6 +73,7 @@ node scripts/import-snapshot.mjs --name external \
 - `memory:instructions` 是静态 system prompt 段（记忆使用、引用、验证、更新规则），不含工作区或会话特定字段，因此跨会话一致，每个会话只提交一次，而不是每轮追加替换 system 消息。
 - `memory:context` 是 runtime-context 段，携带当前工作区、当前会话 id 和受预算约束的记忆摘要。它在会话内冻结（首次使用时计算，并复用到会话销毁），因此 runtime-context 快照每个会话只变化一次，而不是每次记忆更新都变化。新会话读取最新摘要；实时文件仍可通过 `memory_search` 检索。
 - `proactiveRecall: true` 只在召回块变化时，把它作为独立的 `memory-recall` 消息追加（受 `recallMaxChars` 约束，默认 2,200 字符）；冻结的记忆摘要快照不会重发。这样每轮开销有界，同时保留此前的对话前缀缓存。
+- `sessionStateBlock: true`（默认 false）会在每轮第 1 步把确定性的短期状态块作为独立的 `memory-state` 消息追加，且只在渲染结果变化或压缩后注入。它不会触碰 `memory:instructions` 或冻结的 `memory:context` 快照。状态块由 `session-state.mjs` 从结构化会话事件（prompt、编辑、失败/重试的命令和工具、结构化决策）生成，受 `sessionStateBudgetBytes`（默认 2,048）约束；超过 `sessionStatePointerThresholdBytes`（默认 640）或剩余预算的条目会变成 `session_event_read({"seq":N})` 指针，而不是被截断。每次评估都会记录 `session_state` 指标；`memory_status.metrics.sessionState` 汇总注入/未变化/空块次数、块大小和耗时，便于对比启用前后的 token 开销与 `llm_call` 使用量。
 
 ## 纠正、遗忘与隐私
 
@@ -110,6 +111,7 @@ node scripts/import-snapshot.mjs --name external \
 - 导入控制：`maxImportChars` 限制每个导入的 `memory_summary.md` / `MEMORY.md` 进入归并提示词的字符量。
 - 共享记忆同步：`syncMemoryOnConsolidate`（默认 false）在模型归并前后运行 `scripts/sync-memory.mjs`（归并前带 `--pull-only`）；`syncMemoryScript` 可选覆盖脚本路径。
 - 指标：`metricsEnabled`（默认 true）写入 `metrics.jsonl`；`metricsMaxBytes`（默认 5 MiB）写满后轮转为 `metrics.jsonl.1`。
+- 确定性会话状态：`sessionStateBlock`（默认 false）、`sessionStateBudgetBytes`（默认 2,048）、`sessionStatePointerThresholdBytes`（默认 640）。
 - 路径：`rootPath`、`sessionsRoot`。
 - 结构化召回：`knowledgeRoots`、`knowledgeExclude`、`recallEnabled`、`proactiveRecall`、`maxRecallCards`、`recallMaxChars`、`cardMaxChars`、`minScore`、`proactiveRecallMinScore`、`inactiveStatuses`、`cardExcludeFields`、`cardFieldPriority`。
 - 隐私：`redactPatterns`、`excludeWorkspaces`。
@@ -145,11 +147,18 @@ node scripts/sync-memory.mjs --root ~/.dsh/memory
 - `consolidate_skip`：基于指纹的跳过，包含 `trigger`、`pendingChanges` 和输入大小
 - `sync`：同步阶段、耗时以及成功/失败
 - `recall` / `search`：延迟、结果数量以及注入/返回字符数（不含查询文本）
+- `session_state`：`injected`、`reason`（`injected` / `unchanged` / `empty` / `error`）、`blockChars`、`blockBytes`、`selected`、`pointers`、`omitted` 和 `durationMs`
 
 `memory_status` 包含最近 500 条事件的 `metrics` 汇总。该文件仅保存在本机，不参与共享记忆同步。指标永远不会注入 system prompt、记忆上下文或搜索/召回结果，因此启用指标不会改变会话提示词前缀或缓存行为。
 
+要对比启用 `sessionStateBlock` 前后的 token 与 LLM 调用变化，可分别保留两个时期的 `metrics.jsonl` 快照并运行：
+
+```sh
+node scripts/compare-metrics.mjs --before before.jsonl --after after.jsonl
+```
+
 ## 离线评测与守卫测试
 
-`npm run eval:recall` 运行 `eval/` 下的标注夹具（12 条结构化知识查询和 6 条记忆搜索查询），报告 `recall@1`、`recall@top`、MRR 以及注入块大小。`test/guards.test.mjs` 锁定工具 schema 字节稳定、静态提示词文本、注入预算、不切卡片、密钥脱敏、零网络客户端调用点以及主动召回反馈计数。`test/eval.test.mjs` 确保评测保持在质量与预算阈值之上。
+`npm run eval:recall` 运行 `eval/` 下的标注夹具（12 条结构化知识查询和 6 条记忆搜索查询），报告 `recall@1`、`recall@top`、MRR 以及注入块大小。`test/guards.test.mjs` 锁定工具 schema 字节稳定、静态提示词文本、注入预算、不切卡片、密钥脱敏、零网络客户端调用点以及主动召回反馈计数。`test/session-state.test.mjs` 和 `test/session-state-plugin.test.mjs` 覆盖确定性 journal、opt-in 注入、压缩后重新注入与指标记录。`test/eval.test.mjs` 确保评测保持在质量与预算阈值之上。
 
 未完成的后续事项记录在 [TODO.md](TODO.md)。

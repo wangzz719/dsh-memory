@@ -73,6 +73,7 @@ The stable system-prompt section tells the agent when to call `memory_recall`. I
 - `memory:instructions` is a static system-prompt section (memory usage, citation, verification, update rules) with no workspace or session-specific fields, so it is identical across sessions and committed once per session instead of appending replacement system messages every turn.
 - `memory:context` is a runtime-context section carrying the current workspace, current session id, and budgeted memory summary. It is frozen per session (computed on first use and reused until the session is disposed), so the runtime-context snapshot changes once per session rather than on every memory update. New sessions read the latest summary; live files remain searchable with `memory_search`.
 - `proactiveRecall: true` appends only the recall block (bounded by `recallMaxChars`, default 2,200 characters) as a separate `memory-recall` message when it changes; the frozen memory-summary snapshot is not re-sent. This keeps per-turn overhead bounded, while still preserving prior conversation prefix cache.
+- `sessionStateBlock: true` (default false) appends a deterministic short-term state block as a separate `memory-state` message on step 1 of a turn, only when the rendered block changed or after a compaction. It never touches `memory:instructions` or the frozen `memory:context` snapshot. The block is built by `session-state.mjs` from structured session events (prompts, edits, failed/retried commands and tools, structured decisions), bounded by `sessionStateBudgetBytes` (default 2,048), and items over `sessionStatePointerThresholdBytes` (default 640) or the remaining budget become `session_event_read({"seq":N})` pointers instead of being cut. Each evaluation records a `session_state` metric; `memory_status.metrics.sessionState` summarizes injected/unchanged/empty counts, block size, and duration so token overhead and `llm_call` usage can be compared before and after enabling it.
 
 ## Corrections, forgetting, and privacy
 
@@ -110,6 +111,7 @@ Optional keys:
 - Import controls: `maxImportChars` bounds how much of each imported `memory_summary.md` / `MEMORY.md` is included in consolidation prompts.
 - Shared memory sync: `syncMemoryOnConsolidate` (default false) runs `scripts/sync-memory.mjs` before (`--pull-only`) and after model consolidation; `syncMemoryScript` optionally overrides the script path.
 - Metrics: `metricsEnabled` (default true) writes `metrics.jsonl`; `metricsMaxBytes` (default 5 MiB) rotates it to `metrics.jsonl.1` when full.
+- Deterministic session state: `sessionStateBlock` (default false), `sessionStateBudgetBytes` (default 2,048), `sessionStatePointerThresholdBytes` (default 640).
 - Paths: `rootPath`, `sessionsRoot`.
 - Structured recall: `knowledgeRoots`, `knowledgeExclude`, `recallEnabled`, `proactiveRecall`, `maxRecallCards`, `recallMaxChars`, `cardMaxChars`, `minScore`, `proactiveRecallMinScore`, `inactiveStatuses`, `cardExcludeFields`, `cardFieldPriority`.
 - Privacy: `redactPatterns`, `excludeWorkspaces`.
@@ -145,11 +147,18 @@ When `metricsEnabled` is true, the plugin appends one JSON object per line to `m
 - `consolidate_skip`: fingerprint-based skip with `trigger`, `pendingChanges`, and input sizes
 - `sync`: sync phase, duration, and success/failure
 - `recall` / `search`: latency, result counts, and injected/returned character counts (no query text)
+- `session_state`: `injected`, `reason` (`injected` / `unchanged` / `empty` / `error`), `blockChars`, `blockBytes`, `selected`, `pointers`, `omitted`, and `durationMs`
 
 `memory_status` includes a `metrics` summary over the most recent 500 events. The file is host-local and excluded from shared memory sync. Metrics are never injected into system prompts, memory context, or search/recall results, so enabling them does not change the session prompt prefix or cache behavior.
 
+To compare token and LLM-call changes before and after enabling `sessionStateBlock`, keep a `metrics.jsonl` snapshot from each period and run:
+
+```sh
+node scripts/compare-metrics.mjs --before before.jsonl --after after.jsonl
+```
+
 ## Offline evaluation and guard tests
 
-`npm run eval:recall` runs the labeled fixtures under `eval/` (12 structured-knowledge queries and 6 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
+`npm run eval:recall` runs the labeled fixtures under `eval/` (12 structured-knowledge queries and 6 memory-search queries) and reports `recall@1`, `recall@top`, MRR, and injected-block sizes. `test/guards.test.mjs` locks in tool-schema byte stability, static prompt text, injection budgets, no mid-card slicing, secret redaction, zero network client call sites, and proactive-recall feedback counters. `test/session-state.test.mjs` and `test/session-state-plugin.test.mjs` cover the deterministic journal, opt-in injection, compaction re-injection, and metrics. `test/eval.test.mjs` keeps the evaluation above its quality and budget thresholds.
 
 Open follow-ups are tracked in [TODO.md](TODO.md).

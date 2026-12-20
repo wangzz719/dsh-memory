@@ -10,15 +10,19 @@ Open follow-ups from the context-mode design review and the first recall-hardeni
   and the offline evaluation set (`npm run eval:recall`).
 - Partially done: retrieval ranking improvements (field exact/partial matching, path-name
   matching, heading context, empty-line filtering); deterministic session-state journal
-  module and golden tests (not yet injected).
-- Not started: opt-in session-state injection/config, full retrieval upgrade, proactive
-  recall threshold tuning, DSH-native spill/pruner follow-ups.
+  module, opt-in injection/config, and `session_state` metrics (real-session before/after
+  comparison pending).
+- Not started: full retrieval upgrade, proactive recall threshold tuning, DSH-native
+  spill/pruner follow-ups.
 
 ## 1. Deterministic session-state block (priority: high)
 
 Status: in progress. The pure journal projection/renderer and golden tests are in
-`session-state.mjs` and `test/session-state.test.mjs`; opt-in config and `agent/pre-step`
-injection are not wired yet.
+`session-state.mjs` and `test/session-state.test.mjs`; opt-in `sessionStateBlock` config,
+changed-only `agent/pre-step` injection (with compaction re-injection), and `session_state`
+metrics are wired. Real-session before/after token and LLM-call comparison remains.
+(Use `node scripts/compare-metrics.mjs --before <file> --after <file>` on two
+`metrics.jsonl` snapshots.)
 
 Replace reliance on LLM-extracted summaries for short-term session state with a
 deterministic block derived from structured session events.
@@ -97,5 +101,7 @@ sessions; no change to `dsh-memory` data layout or tool schemas.
   offline evaluation landed (see `eval/README.md` for baseline vs. after metrics).
 - 2026-12-20: deterministic session-state journal projection/renderer and golden tests
   landed; injection and metrics comparison remain open.
+- 2026-12-20: opt-in `sessionStateBlock` injection, compaction re-injection, and
+  `session_state` metrics landed; real-session before/after metrics comparison remains open.
 - Update this file when an item lands, or move completed items to the relevant docs with
   the commit reference.

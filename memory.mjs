@@ -160,6 +160,9 @@ export function resolveMemoryConfig(input = {}) {
     syncMemoryScript: typeof raw.syncMemoryScript === 'string' ? raw.syncMemoryScript.trim() : '',
     metricsEnabled: raw.metricsEnabled !== false,
     metricsMaxBytes: positiveInt(raw.metricsMaxBytes, 5 * 1024 * 1024, 64 * 1024, 100 * 1024 * 1024, 'metricsMaxBytes'),
+    sessionStateBlock: raw.sessionStateBlock === true,
+    sessionStateBudgetBytes: positiveInt(raw.sessionStateBudgetBytes, 2048, 256, 20000, 'sessionStateBudgetBytes'),
+    sessionStatePointerThresholdBytes: positiveInt(raw.sessionStatePointerThresholdBytes, 640, 128, 20000, 'sessionStatePointerThresholdBytes'),
     extractProvider: typeof raw.extractProvider === 'string' ? raw.extractProvider.trim() : '',
     extractModel: typeof raw.extractModel === 'string' ? raw.extractModel.trim() : '',
     consolidationProvider: typeof raw.consolidationProvider === 'string' ? raw.consolidationProvider.trim() : '',
@@ -1681,6 +1684,9 @@ export function createMemoryStore(inputConfig = {}) {
       syncMemoryOnConsolidate: config.syncMemoryOnConsolidate,
       metricsEnabled: config.metricsEnabled,
       metricsMaxBytes: config.metricsMaxBytes,
+      sessionStateBlock: config.sessionStateBlock,
+      sessionStateBudgetBytes: config.sessionStateBudgetBytes,
+      sessionStatePointerThresholdBytes: config.sessionStatePointerThresholdBytes,
       extractRoute: config.extractProvider && config.extractModel
         ? { provider: config.extractProvider, model: config.extractModel }
         : null,
@@ -2465,6 +2471,7 @@ export function createMemoryStore(inputConfig = {}) {
       const syncs = events.filter(event => event.event === 'sync');
       const recalls = events.filter(event => event.event === 'recall');
       const searches = events.filter(event => event.event === 'search');
+      const stateEvents = events.filter(event => event.event === 'session_state');
       const usageValue = (event, keys) => {
         if (!event.usage || typeof event.usage !== 'object') return 0;
         for (const key of keys) {
@@ -2517,6 +2524,15 @@ export function createMemoryStore(inputConfig = {}) {
           calls: searches.length,
           avgDurationMs: numberAvg(searches, event => event.durationMs),
           avgResults: numberAvg(searches, event => event.results),
+        },
+        sessionState: {
+          calls: stateEvents.length,
+          injected: stateEvents.filter(event => event.injected === true).length,
+          unchanged: stateEvents.filter(event => event.reason === 'unchanged').length,
+          empty: stateEvents.filter(event => event.reason === 'empty').length,
+          avgBlockChars: numberAvg(stateEvents, event => event.blockChars),
+          maxBlockChars: stateEvents.reduce((max, event) => Math.max(max, Number(event.blockChars) || 0), 0),
+          avgDurationMs: numberAvg(stateEvents, event => event.durationMs),
         },
       };
     } catch {

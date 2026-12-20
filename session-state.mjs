@@ -480,7 +480,9 @@ function collectCandidates(rows, options = {}) {
     };
   };
   const candidates = [];
-  if (lastPrompt) candidates.push(make('last_request', lastPrompt, weights.prompt, { pinned: true }));
+  if (lastPrompt && options.omitLastPrompt !== true) {
+    candidates.push(make('last_request', lastPrompt, weights.prompt, { pinned: true }));
+  }
   for (const row of openErrors.values()) candidates.push(make('open_errors', row, weights.openErrors));
   for (const entry of changedFiles.values()) candidates.push(make('changed_files', entry.row, weights.edit, { count: entry.count }));
   for (const row of decisions) candidates.push(make('decisions', row, weights.decision));
