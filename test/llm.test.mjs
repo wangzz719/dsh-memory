@@ -171,6 +171,31 @@ test('consolidateNow falls back deterministically when the model response is inv
   enhancer.close();
 });
 
+test('consolidation prompt keeps recent notes when previous memory exceeds the input budget', async () => {
+  const root = tempRoot();
+  const store = createMemoryStore({ rootPath: root, maxLlmInputChars: 2000 });
+  store.init();
+  store.saveConsolidated({
+    profile: 'old profile',
+    preferences: Array.from({ length: 40 }, (_, index) => `old preference ${index} ${'x'.repeat(200)}`),
+    workspace_notes: [],
+    reusable_knowledge: [],
+    failures: [],
+    session_insights: [],
+  });
+  store.addNote({ text: 'RECENT_NOTE_MARKER: prefer concise answers.', kind: 'preference', cwd: '/tmp/ws' });
+  const { ctx, calls } = makeCtx([CONSOLIDATE_JSON]);
+  const enhancer = createMemoryEnhancer({ store, ctx });
+  const result = await enhancer.consolidateNow({ useLlm: true });
+  assert.equal(result.ok, true);
+  const prompt = calls[0].messages[0].content[0].text;
+  assert.ok(prompt.length <= 2000);
+  assert.match(prompt, /RECENT_NOTE_MARKER/);
+  assert.match(prompt, /Previous consolidated memory/);
+  assert.match(prompt, /input truncated for model budget/);
+  enhancer.close();
+});
+
 test('consolidateNow skips unchanged inputs after a successful merge', async () => {
   const root = tempRoot();
   const store = createMemoryStore({ rootPath: root });
