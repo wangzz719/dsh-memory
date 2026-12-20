@@ -38,6 +38,11 @@ Summary text about rollback and upstream drift.
   assert.equal(byChunk.results[0].id, 'case-ident');
   assert.equal(byChunk.results[0].chunk.heading, 'Nginx config drift > Details > Rollback checklist');
   assert.equal(byChunk.results[0].chunk.line, 14);
+  assert.equal('rrfScore' in byChunk.results[0], false);
+
+  const rootChunk = store.recall({ query: 'Nginx config drift' });
+  assert.equal(rootChunk.results[0].id, 'case-ident');
+  assert.equal(rootChunk.results[0].chunk, undefined);
 
   const hyphenVariant = store.recall({ query: 'ERR-UPSTREAM-TIMEOUT' });
   assert.equal(hyphenVariant.results[0].id, 'case-ident');

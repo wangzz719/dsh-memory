@@ -953,12 +953,15 @@ function scoreKnowledgeEntry(entry, querySignals, queryTokens) {
       matched.push(`title=${titleHits}`);
     }
   }
+  const rootTitles = new Set([entry.title, entry.heading].filter(Boolean));
   return {
     score: structuredScore + textScore,
     structuredScore,
     textScore,
     matched: dedupeStrings(matched),
-    chunk: bestChunk ? { heading: bestChunk.path, line: bestChunk.line, endLine: bestChunk.endLine } : null,
+    chunk: bestChunk && !rootTitles.has(bestChunk.path)
+      ? { heading: bestChunk.path, line: bestChunk.line, endLine: bestChunk.endLine }
+      : null,
   };
 }
 
@@ -1081,7 +1084,6 @@ function recallKnowledge(knowledge, input = {}, config = resolveMemoryConfig()) 
       line: entry.line,
       endLine: entry.endLine,
       heading: entry.heading || entry.title,
-      ...entry.rrfScore !== undefined ? { rrfScore: Number(entry.rrfScore.toFixed(6)) } : {},
       ...entry.chunk ? { chunk: entry.chunk } : {},
       card: renderKnowledgeCard(entry, config),
     })),
