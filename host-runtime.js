@@ -4,13 +4,13 @@ import { pathToFileURL } from 'node:url';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 
 // Keep the accepted kernels explicit: a future release is not proof of API compatibility.
-const SUPPORTED_VERSIONS = new Set(['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2']);
+const SUPPORTED_VERSIONS = new Set(['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.4.0-rc.2']);
 
 function runtimeAt(directory) {
   const anchor = realpathSync(join(directory, 'package.json'));
   const manifest = JSON.parse(readFileSync(anchor, 'utf8'));
   if (manifest.name !== '@deepseek-ai/dsh' || !SUPPORTED_VERSIONS.has(manifest.version)) {
-    throw new Error('dsh-memory requires a supported DSH runtime: 0.2.2-rc.5, 0.3.0-rc.1 or 0.3.0-rc.2.');
+    throw new Error(`dsh-memory requires a supported DSH runtime: ${[...SUPPORTED_VERSIONS].join(', ')}.`);
   }
   return { anchor, version: manifest.version };
 }
